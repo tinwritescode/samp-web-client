@@ -116,7 +116,9 @@ export function createGameClientRoutes(options) {
     const crashReportAllowed = createRateLimiter({ max: 12, windowMs: 60_000 });
     const logClientCrash = options.onClientCrash ??
         ((entry) => {
-            process.stderr.write(`${JSON.stringify(entry)}\n`);
+            // Railway's JSON log parser treats `message` as an alias for `msg` and drops it when both exist.
+            const { message, ...rest } = entry;
+            process.stderr.write(`${JSON.stringify({ ...rest, errorMessage: message })}\n`);
         });
     let activeArtworkFetches = 0;
     const artifactCache = createWasmArtifactCache({ engineCacheDir: options.engineCacheDir });
