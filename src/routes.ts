@@ -12,11 +12,12 @@ import {
   createRateLimiter,
   encodingQuality,
   extractHonoClientIp,
-  honoClientIpKey,
   hostFromOrigin,
   normalizeHostHeader,
   parseOrigin,
+  rateLimitIpKey,
   sameTicket,
+  type HeaderContext,
 } from "./http-helpers.js";
 import { createClientPatcher, type ClientPatcher, type WebClientProfile } from "./patches.js";
 import { createWasmArtifactCache, ENGINE_PATCHES, type PrewarmTask } from "./wasm-artifact-cache.js";
@@ -92,6 +93,10 @@ export interface GameClientOptions {
   readonly maxArtworkBytes?: number;
   readonly proxySecretHeader?: string;
   readonly proxyIpHeader?: string;
+  /** Optional client IP extractor so callers share one proxy/XFF policy across all routes. */
+  readonly extractClientIp?: (c: HeaderContext) => string;
+  /** Optional rate-limit IP key mapper (defaults to `/64` IPv6 prefix collapse). */
+  readonly clientIpKey?: (rawIp: string) => string;
   /** Optional sink for structured client crash reports (defaults to JSON lines on stderr). */
   readonly onClientCrash?: (entry: ClientCrashLogEntry) => void;
 }
@@ -170,6 +175,8 @@ export function createGameClientRoutes(options: GameClientOptions): Hono {
   };
   const artworkAllowed = createRateLimiter({ max: 120, windowMs: 60_000 });
   const crashReportAllowed = createRateLimiter({ max: 12, windowMs: 60_000 });
+  const getClientIp = options.extractClientIp ?? extractHonoClientIp;
+  const toIpKey = options.clientIpKey ?? rateLimitIpKey;
   const logClientCrash =
     options.onClientCrash ??
     ((entry: ClientCrashLogEntry) => {
@@ -205,7 +212,7 @@ export function createGameClientRoutes(options: GameClientOptions): Hono {
             : null;
           if (!reqOrigin || !selfOrigin || reqOrigin !== selfOrigin) return c.text("Forbidden", 403);
         }
-        if (!crashReportAllowed(honoClientIpKey(c))) return c.text("Too Many Requests", 429);
+        if (!crashReportAllowed(toIpKey(getClientIp(c)))) return c.text("Too Many Requests", 429);
         await next();
       },
       bodyCap(8192),
@@ -214,7 +221,7 @@ export function createGameClientRoutes(options: GameClientOptions): Hono {
         const body = c.req.valid("json");
         logClientCrash({
           msg: "client_crash",
-          ip: extractHonoClientIp(c),
+          ip: getClientIp(c),
           ua: (c.req.header("user-agent") ?? "").slice(0, 180),
           ...body,
           message: redactCrashText(body.message),
@@ -238,8 +245,8 @@ export function createGameClientRoutes(options: GameClientOptions): Hono {
         badRequest,
       ),
       async (c) => {
-        const rawIp = extractHonoClientIp(c);
-        const ip = honoClientIpKey(c);
+        const rawIp = getClientIp(c);
+        const ip = toIpKey(rawIp);
         if (!artworkAllowed(ip)) return c.text("Too Many Requests", 429);
         const { url, max, ticket } = c.req.valid("query");
         const checkTicket =

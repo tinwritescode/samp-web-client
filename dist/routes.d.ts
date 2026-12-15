@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
+import { type HeaderContext } from "./http-helpers.js";
 import { type ClientPatcher, type WebClientProfile } from "./patches.js";
 export declare const CLIENT_FILES: readonly ["local.html", "client.wasm", "manifest.json"];
 export declare const DEFAULT_MAX_ARTWORK_BYTES = 33554432;
@@ -60,6 +61,10 @@ export interface GameClientOptions {
     readonly maxArtworkBytes?: number;
     readonly proxySecretHeader?: string;
     readonly proxyIpHeader?: string;
+    /** Optional client IP extractor so callers share one proxy/XFF policy across all routes. */
+    readonly extractClientIp?: (c: HeaderContext) => string;
+    /** Optional rate-limit IP key mapper (defaults to `/64` IPv6 prefix collapse). */
+    readonly clientIpKey?: (rawIp: string) => string;
     /** Optional sink for structured client crash reports (defaults to JSON lines on stderr). */
     readonly onClientCrash?: (entry: ClientCrashLogEntry) => void;
 }

@@ -127,13 +127,14 @@ function isTrustedProxyIp(raw: string): boolean {
   return false;
 }
 
+const MAX_TRUSTED_PROXY_HOPS = 4;
+
 function resolveTrustedProxyHops(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.TRUSTED_PROXY_HOPS?.trim();
-  if (raw !== undefined && raw !== "") {
-    const parsed = Number(raw);
-    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 8) return parsed;
+  const configured = env.TRUSTED_PROXY_HOPS?.trim();
+  if (configured !== undefined && configured !== "" && /^\d+$/.test(configured)) {
+    return Math.min(MAX_TRUSTED_PROXY_HOPS, Number(configured));
   }
-  return 1;
+  return env.RAILWAY_ENVIRONMENT?.trim() || env.RAILWAY_ENVIRONMENT_ID?.trim() ? 1 : 0;
 }
 
 export type HeaderContext = {
@@ -152,27 +153,28 @@ function nodeReqRemoteAddress(env: unknown): string | undefined {
 
 export function extractHonoClientIp(c: HeaderContext): string {
   const direct = normalizeIp(nodeReqRemoteAddress(c.env) ?? "");
-  const trustCloudflare = process.env.TRUST_CLOUDFLARE === "1";
-  const trustedHops = resolveTrustedProxyHops(process.env);
   const isPrivatePeer = !direct || isTrustedProxyIp(direct);
-  if (trustCloudflare && isPrivatePeer) {
+  if (!isPrivatePeer) return direct;
+  if (process.env.TRUST_CLOUDFLARE === "1") {
     const cfIp = c.req.header("cf-connecting-ip")?.trim();
     if (cfIp) return normalizeIp(cfIp);
   }
-  if (trustedHops > 0 && isPrivatePeer) {
-    const xff = c.req.header("x-forwarded-for");
-    if (xff) {
-      const chain = xff.split(",").map((s) => normalizeIp(s)).filter(Boolean);
-      if (chain.length > 0) {
-        const idx = Math.max(0, chain.length - trustedHops);
-        const picked = chain[idx];
-        if (picked) return picked;
-      }
+  const xff = c.req.header("x-forwarded-for");
+  if (xff) {
+    const entries = xff.split(",").map(normalizeIp).filter(Boolean);
+    const publicEntries = entries.filter((candidate) => !isTrustedProxyIp(candidate));
+    if (publicEntries.length > 0) {
+      const hops = resolveTrustedProxyHops(process.env);
+      const idx = Math.max(0, publicEntries.length - 1 - hops);
+      const picked = publicEntries[idx];
+      if (picked) return picked;
     }
-    const xReal = c.req.header("x-real-ip")?.trim();
-    if (xReal) return normalizeIp(xReal);
+    const first = entries[0];
+    if (first) return first;
   }
-  return direct || "127.0.0.1";
+  const xReal = c.req.header("x-real-ip")?.trim();
+  if (xReal) return normalizeIp(xReal);
+  return direct || "unknown";
 }
 
 export function honoClientIpKey(c: HeaderContext): string {

@@ -193,6 +193,36 @@ describe("createGameClientRoutes", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves forwarded player IP for /artwork ticket verification when TRUSTED_PROXY_HOPS=0", async () => {
+    const prevHops = process.env.TRUSTED_PROXY_HOPS;
+    process.env.TRUSTED_PROXY_HOPS = "0";
+    try {
+      const seenIps: string[] = [];
+      const app = createGameClientRoutes({
+        profile: SAMPLE_PROFILE,
+        gameDir: null,
+        sampHost: "127.0.0.1",
+        sampPort: 7777,
+        noStore: "no-store",
+        artworkCdnOrigin: "https://cdn.example",
+        verifyPlayTicket: (ticket, rawIp) => {
+          seenIps.push(rawIp);
+          return ticket === "valid" && rawIp === "203.0.113.42";
+        },
+      });
+      const res = await app.request(
+        "http://main.example/artwork?url=http%3A%2F%2F127.0.0.1%3A7777%2Fcar.dff&max=1000&ticket=valid",
+        { headers: { "x-forwarded-for": "203.0.113.42" } },
+      );
+      assert.equal(res.status, 302);
+      assert.equal(res.headers.get("location"), "https://cdn.example/artwork/car.dff");
+      assert.deepEqual(seenIps, ["203.0.113.42"]);
+    } finally {
+      if (prevHops === undefined) delete process.env.TRUSTED_PROXY_HOPS;
+      else process.env.TRUSTED_PROXY_HOPS = prevHops;
+    }
+  });
 });
 
 const realClientDir = process.env.SAMP_CLIENT_DIR ?? path.join(os.homedir(), "Coding/side/dayz-samp-runtime/client");

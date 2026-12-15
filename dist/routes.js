@@ -6,7 +6,7 @@ import { createStreamBody } from "@hono/node-server/utils/stream";
 import { getMimeType } from "hono/utils/mime";
 import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
-import { badRequest, bodyCap, createRateLimiter, encodingQuality, extractHonoClientIp, honoClientIpKey, hostFromOrigin, normalizeHostHeader, parseOrigin, sameTicket, } from "./http-helpers.js";
+import { badRequest, bodyCap, createRateLimiter, encodingQuality, extractHonoClientIp, hostFromOrigin, normalizeHostHeader, parseOrigin, rateLimitIpKey, sameTicket, } from "./http-helpers.js";
 import { createClientPatcher } from "./patches.js";
 import { createWasmArtifactCache, ENGINE_PATCHES } from "./wasm-artifact-cache.js";
 export const CLIENT_FILES = ["local.html", "client.wasm", "manifest.json"];
@@ -114,6 +114,8 @@ export function createGameClientRoutes(options) {
     };
     const artworkAllowed = createRateLimiter({ max: 120, windowMs: 60_000 });
     const crashReportAllowed = createRateLimiter({ max: 12, windowMs: 60_000 });
+    const getClientIp = options.extractClientIp ?? extractHonoClientIp;
+    const toIpKey = options.clientIpKey ?? rateLimitIpKey;
     const logClientCrash = options.onClientCrash ??
         ((entry) => {
             // Railway's JSON log parser treats `message` as an alias for `msg` and drops it when both exist.
@@ -149,14 +151,14 @@ export function createGameClientRoutes(options) {
             if (!reqOrigin || !selfOrigin || reqOrigin !== selfOrigin)
                 return c.text("Forbidden", 403);
         }
-        if (!crashReportAllowed(honoClientIpKey(c)))
+        if (!crashReportAllowed(toIpKey(getClientIp(c))))
             return c.text("Too Many Requests", 429);
         await next();
     }, bodyCap(8192), zValidator("json", ClientCrashReportSchema, badRequest), (c) => {
         const body = c.req.valid("json");
         logClientCrash({
             msg: "client_crash",
-            ip: extractHonoClientIp(c),
+            ip: getClientIp(c),
             ua: (c.req.header("user-agent") ?? "").slice(0, 180),
             ...body,
             message: redactCrashText(body.message),
@@ -172,8 +174,8 @@ export function createGameClientRoutes(options) {
         max: z.coerce.number().int().positive().max(maxArtworkBytes),
         ticket: z.string().optional(),
     }), badRequest), async (c) => {
-        const rawIp = extractHonoClientIp(c);
-        const ip = honoClientIpKey(c);
+        const rawIp = getClientIp(c);
+        const ip = toIpKey(rawIp);
         if (!artworkAllowed(ip))
             return c.text("Too Many Requests", 429);
         const { url, max, ticket } = c.req.valid("query");

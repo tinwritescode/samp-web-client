@@ -1,4 +1,5 @@
 export { cp1258 } from "./cp1258.js";
+export { type HeaderContext } from "./http-helpers.js";
 export {
   applyPatchRules,
   BASE_ENGINE_JS_RULES,
