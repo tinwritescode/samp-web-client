@@ -1,0 +1,217 @@
+import { timingSafeEqual } from "node:crypto";
+import { bodyLimit } from "hono/body-limit";
+const MAX_RATE_KEYS = 10_000;
+export const badRequest = (result, c) => {
+    if (!result.success)
+        return c.json({ error: "bad_request" }, 400);
+};
+export const bodyCap = (maxSize) => bodyLimit({ maxSize, onError: (c) => c.json({ error: "bad_request" }, 400) });
+export function sameTicket(a, b) {
+    const ab = Buffer.from(a);
+    const bb = Buffer.from(b);
+    return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+export function encodingQuality(acceptEncoding, target) {
+    if (!acceptEncoding)
+        return 0;
+    let wildcard = null;
+    for (const part of acceptEncoding.split(",")) {
+        const [rawName, ...params] = part.trim().split(";");
+        const name = rawName?.trim().toLowerCase();
+        if (!name)
+            continue;
+        let q = 1;
+        for (const p of params) {
+            const [k, v] = p.split("=").map((s) => s.trim().toLowerCase());
+            if (k === "q" && v !== undefined) {
+                const parsed = Number(v);
+                q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+            }
+        }
+        if (name === target)
+            return q;
+        if (name === "*")
+            wildcard = q;
+    }
+    return wildcard ?? 0;
+}
+export function parseOrigin(raw) {
+    if (!raw)
+        return null;
+    try {
+        const u = new URL(raw);
+        if (u.protocol !== "http:" && u.protocol !== "https:")
+            return null;
+        return u.origin;
+    }
+    catch {
+        return null;
+    }
+}
+export function parseOriginList(raw) {
+    const out = [];
+    for (const part of raw?.split(",") ?? []) {
+        const origin = parseOrigin(part.trim());
+        if (origin && !out.includes(origin))
+            out.push(origin);
+    }
+    return out;
+}
+export function normalizeHostHeader(raw) {
+    if (!raw)
+        return null;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || /[/?#@\\\s]/.test(trimmed))
+        return null;
+    try {
+        const parsed = new URL(`http://${trimmed}`);
+        if (parsed.pathname !== "/" || parsed.search || parsed.hash)
+            return null;
+        return parsed.hostname.toLowerCase();
+    }
+    catch {
+        return null;
+    }
+}
+export function hostFromOrigin(raw) {
+    if (!raw)
+        return null;
+    try {
+        return new URL(raw).hostname.toLowerCase();
+    }
+    catch {
+        return null;
+    }
+}
+export function normalizeIp(raw) {
+    const trimmed = raw.trim().replace(/^\[|\]$/g, "");
+    return trimmed.toLowerCase().startsWith("::ffff:") ? trimmed.slice(7) : trimmed;
+}
+function expandIpv6Groups(raw) {
+    const noZone = raw.split("%")[0] ?? raw;
+    const halves = noZone.split("::");
+    if (halves.length > 2)
+        return null;
+    if (halves.length === 1) {
+        const groups = noZone.split(":");
+        return groups.length === 8 && groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g)) ? groups : null;
+    }
+    const left = halves[0] === "" ? [] : (halves[0] ?? "").split(":");
+    const right = halves[1] === "" ? [] : (halves[1] ?? "").split(":");
+    if (left.some((g) => !/^[0-9a-f]{1,4}$/i.test(g)) || right.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) {
+        return null;
+    }
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1)
+        return null;
+    return [...left, ...Array(missing).fill("0"), ...right];
+}
+export function rateLimitIpKey(raw) {
+    const ip = normalizeIp(raw).toLowerCase();
+    if (!ip.includes(":"))
+        return ip;
+    const groups = expandIpv6Groups(ip);
+    if (!groups)
+        return ip.split("%")[0] ?? ip;
+    return `${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
+}
+function isTrustedProxyIp(raw) {
+    const ip = normalizeIp(raw).toLowerCase();
+    if (!ip)
+        return false;
+    if (ip === "127.0.0.1" || ip === "::1")
+        return true;
+    if (ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("fc") || ip.startsWith("fd"))
+        return true;
+    if (ip.startsWith("172.")) {
+        const second = Number(ip.split(".")[1]);
+        if (second >= 16 && second <= 31)
+            return true;
+    }
+    if (ip.startsWith("100.")) {
+        const second = Number(ip.split(".")[1]);
+        if (second >= 64 && second <= 127)
+            return true;
+    }
+    return false;
+}
+function resolveTrustedProxyHops(env = process.env) {
+    const raw = env.TRUSTED_PROXY_HOPS?.trim();
+    if (raw !== undefined && raw !== "") {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 8)
+            return parsed;
+    }
+    return 1;
+}
+function nodeReqRemoteAddress(env) {
+    if (typeof env !== "object" || env === null || !("incoming" in env))
+        return undefined;
+    const incoming = env.incoming;
+    if (typeof incoming !== "object" || incoming === null || !("socket" in incoming))
+        return undefined;
+    const socket = incoming.socket;
+    if (typeof socket !== "object" || socket === null || !("remoteAddress" in socket))
+        return undefined;
+    return typeof socket.remoteAddress === "string" ? socket.remoteAddress : undefined;
+}
+export function extractHonoClientIp(c) {
+    const direct = normalizeIp(nodeReqRemoteAddress(c.env) ?? "");
+    const trustCloudflare = process.env.TRUST_CLOUDFLARE === "1";
+    const trustedHops = resolveTrustedProxyHops(process.env);
+    const isPrivatePeer = !direct || isTrustedProxyIp(direct);
+    if (trustCloudflare && isPrivatePeer) {
+        const cfIp = c.req.header("cf-connecting-ip")?.trim();
+        if (cfIp)
+            return normalizeIp(cfIp);
+    }
+    if (trustedHops > 0 && isPrivatePeer) {
+        const xff = c.req.header("x-forwarded-for");
+        if (xff) {
+            const chain = xff.split(",").map((s) => normalizeIp(s)).filter(Boolean);
+            if (chain.length > 0) {
+                const idx = Math.max(0, chain.length - trustedHops);
+                const picked = chain[idx];
+                if (picked)
+                    return picked;
+            }
+        }
+        const xReal = c.req.header("x-real-ip")?.trim();
+        if (xReal)
+            return normalizeIp(xReal);
+    }
+    return direct || "127.0.0.1";
+}
+export function honoClientIpKey(c) {
+    return rateLimitIpKey(extractHonoClientIp(c));
+}
+export function createRateLimiter({ max, windowMs, maxKeys = MAX_RATE_KEYS, }) {
+    const hits = new Map();
+    const timer = setInterval(() => {
+        const cutoff = Date.now() - windowMs;
+        for (const [key, list] of hits) {
+            if ((list.at(-1) ?? 0) <= cutoff)
+                hits.delete(key);
+        }
+    }, Math.min(windowMs, 60_000));
+    timer.unref();
+    return (key, now = Date.now()) => {
+        const cutoff = now - windowMs;
+        const prev = hits.get(key);
+        const recent = prev ? prev.filter((t) => t > cutoff) : [];
+        if (recent.length >= max) {
+            hits.set(key, recent);
+            return false;
+        }
+        recent.push(now);
+        hits.delete(key);
+        while (hits.size >= Math.max(1, maxKeys)) {
+            const oldest = hits.keys().next().value;
+            if (oldest === undefined)
+                break;
+            hits.delete(oldest);
+        }
+        hits.set(key, recent);
+        return true;
+    };
+}
