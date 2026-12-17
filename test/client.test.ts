@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   applyPatchRules,
   clientFileName,
@@ -336,6 +337,100 @@ describe("patchWasmWithCvsSidecar", () => {
     const res = patchWasmWithCvsSidecar(tiny);
     assert.equal(res.kind, "skipped");
     assert.equal(res.wasm, tiny);
+  });
+
+  test("CVS binds nearby vehicles with the same custom model to distinct slots once per vid", async () => {
+    const shim = await readFile(new URL("../shims/cvs-vehicle-shim.js", import.meta.url), "utf8");
+    const memory = new WebAssembly.Memory({ initial: 256 });
+    const u8 = new Uint8Array(memory.buffer);
+    const u16 = new Uint16Array(memory.buffer);
+    const u32 = new Uint32Array(memory.buffer);
+    const f32 = new Float32Array(memory.buffer);
+    const rebuilt: number[] = [];
+    let heap = 0x10000;
+    let vehicles = "V|188|30008|0|0|0\nV|192|30008|0.1|0|0\nV|192|30008|4|0|0";
+    const manifest = "M|30008|579|car.dff|car.txd|0|0|0|0\nM|30009|579|car.dff|car.txd|0|0|0|0";
+    const cvs = runInNewContext(`${shim}\nglobalThis.gtavlcCvs`, {
+      setInterval: () => 1,
+      URLSearchParams, TextEncoder,
+      fetch: async (url: string) => {
+        if (url === "/cvs/manifest") return new Response(manifest);
+        if (url === "/cvs/vehicles") return new Response(vehicles);
+        return new Response(new Uint32Array([0x10, 0, 0])); // Empty RenderWare clump
+      },
+      __gtavlcWasm: {
+        isIdle: () => true,
+        getU8: () => u8,
+        getU16: () => u16,
+        getU32: () => u32,
+        getF32: () => f32,
+        rawExports: {
+          cvs_set_state() {},
+          cvs_free() {},
+          cvs_malloc(size: number) {
+            const ptr = heap;
+            heap += (size + 3) & ~3;
+            return ptr;
+          },
+          cvs_find_txd_slot: () => 1,
+          cvs_load_txd: () => 1,
+          cvs_read_clump: () => 0x5000,
+          cvs_vcall1() {},
+          cvs_vcall2(index: number, ptr: number, arg: number) {
+            if (index === abi.VT_SET_CLUMP) {
+              u32[(ptr + abi.OFF_MI_CLUMP) >> 2] = arg;
+              u32[(ptr + abi.OFF_MI_VEH_STRUCT) >> 2] = 0x6000;
+            } else if (index === abi.VT_SET_MODEL_INDEX) {
+              rebuilt.push(ptr);
+            }
+          },
+        },
+      },
+    });
+    const abi = cvs.ABI;
+    const pool = 0x100;
+    const first = 0x2000;
+    const second = first + abi.VEHICLE_STRIDE;
+    const third = second + abi.VEHICLE_STRIDE;
+    const vtable = 0x400;
+    u32[abi.ADDR_VEHICLE_POOL_PTR >> 2] = pool;
+    u32.set([first, 0x200, 3], pool >> 2);
+    u32[abi.ADDR_VEH_STRUCT_POOL_PTR >> 2] = 0x300;
+    u32[0x300 >> 2] = 0x310;
+    u32.set([0, 0x320, 1], 0x310 >> 2);
+    u8[0x320] = 0x80;
+    u32[abi.ADDR_MODEL_INFO_PTRS_PTR >> 2] = 0x800;
+    u32[(0x800 >> 2) + 579] = 0x1800;
+    u32[0x1800 >> 2] = vtable;
+    for (const index of [abi.VT_SET_CLUMP, abi.VT_DELETE_RW, abi.VT_SET_MODEL_INDEX, abi.VT_PRERENDER, abi.VT_RENDER]) {
+      u32[(vtable >> 2) + index] = index;
+    }
+    for (const [i, ptr] of [first, second, third].entries()) {
+      u32[ptr >> 2] = vtable;
+      u16[(ptr + abi.OFF_ENT_MODEL_INDEX) >> 1] = 579;
+      u32[(ptr + abi.OFF_ENT_RW_OBJECT) >> 2] = 0x7000 + i * 4;
+      f32[(ptr + abi.OFF_ENT_PLACEMENT) >> 2] = i * 2;
+    }
+
+    await cvs.syncNow();
+    assert.equal(cvs.getStatus().lastError, null);
+    assert.deepEqual(rebuilt, [first, second]);
+    assert.equal(cvs.getBoundCount(), 2);
+
+    // A repeated vid cannot claim a spare slot, even with a different custom model.
+    vehicles += "\nV|188|30009|4|0|0";
+    await cvs.syncNow();
+    assert.deepEqual(rebuilt, [first, second]);
+    vehicles = "V|193|30009|0|0|0";
+    await cvs.syncNow();
+    assert.deepEqual(rebuilt, [first, second, third]);
+    assert.equal(cvs.getBoundCount(), 3);
+
+    // A new pool generation releases its old vid for the next match.
+    u8[0x200] = 1;
+    vehicles = "V|188|30008|0|0|0";
+    await cvs.syncNow();
+    assert.deepEqual(rebuilt, [first, second, third, first]);
   });
 
   test("createClientPatcher injects cvs-vehicle-shim and exposes WASM bridge when enableCustomVehicles is true", () => {

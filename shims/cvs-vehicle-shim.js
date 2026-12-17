@@ -592,7 +592,8 @@
     let changed = false;
 
     // 1. Prune stale bindings when vehicles stream out or change clump
-    for (const [vehPtr, b] of Array.from(state.bound.entries())) {
+    const boundVids = new Set();
+    for (const [vehPtr, b] of state.bound) {
       const idx = Math.trunc((vehPtr - objs) / ABI.VEHICLE_STRIDE);
       const alive =
         idx >= 0 &&
@@ -600,7 +601,9 @@
         (u8[flagsPtr + idx] & 0x80) === 0 &&
         u8[flagsPtr + idx] === b.flag &&
         (u32[(vehPtr + ABI.OFF_ENT_RW_OBJECT) >> 2] >>> 0) === b.clump;
-      if (!alive) {
+      if (alive) {
+        boundVids.add(b.vid);
+      } else {
         state.bound.delete(vehPtr);
         changed = true;
       }
@@ -608,6 +611,7 @@
 
     // 2. Match server-reported CVS vehicles to streamed CVehicle pool slots by model + position
     for (const v of state.vehicles) {
+      if (boundVids.has(v.vid)) continue;
       const model = state.models.get(v.custom);
       if (!model) continue;
 
@@ -623,11 +627,7 @@
         if (modelIdx !== model.base) continue;
         if (!u32[(vehPtr + ABI.OFF_ENT_RW_OBJECT) >> 2]) continue;
 
-        const existing = state.bound.get(vehPtr);
-        if (existing && existing.custom === v.custom) {
-          bestVeh = 0;
-          break;
-        }
+        if (state.bound.has(vehPtr)) continue;
         const [vx, vy, vz] = readVehiclePos(wasm, vehPtr);
         const dx = vx - v.x;
         const dy = vy - v.y;
@@ -645,6 +645,7 @@
       if (!lm) continue;
       const clump = rebuildVehicle(wasm, bestVeh, model.base, lm);
       if (clump) {
+        boundVids.add(v.vid);
         state.bound.set(bestVeh, {
           vid: v.vid,
           custom: model.id,
