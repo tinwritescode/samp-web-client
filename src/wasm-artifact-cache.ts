@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import path from "node:path";
 import { promisify } from "node:util";
 import { brotliCompress, brotliDecompress, constants } from "node:zlib";
+import { CVS_WASM_HOOK_VERSION, patchWasmWithCvsSidecar } from "./wasm-cvs-hook.js";
 
 const brotliCompressAsync = promisify(brotliCompress);
 const brotliDecompressAsync = promisify(brotliDecompress);
@@ -11,6 +12,11 @@ export interface WasmBytePatch {
   readonly offset: number;
   readonly bytes: string;
   readonly replace: readonly number[];
+}
+
+export interface WasmPatchOptions {
+  /** Append the Custom-Vehicle-Samp (CVS) WASM sidecar exports and pure-WASM PreRender/Render hooks. */
+  readonly enableCvsVehicleHook?: boolean;
 }
 
 // Verified in-place patches found with `wasm-objdump -d` against the shipped engine builds:
@@ -30,9 +36,10 @@ export const ENGINE_PATCHES = new Map<string, readonly WasmBytePatch[]>([
   ]],
 ]);
 
-function patchFingerprint(patches: readonly WasmBytePatch[]): string {
+function patchFingerprint(patches: readonly WasmBytePatch[], options?: WasmPatchOptions): string {
   const hash = createHash("sha256");
   for (const patch of patches) hash.update(`${patch.offset}:${patch.bytes}:${patch.replace.join(",")};`);
+  if (options?.enableCvsVehicleHook) hash.update(`cvs:${CVS_WASM_HOOK_VERSION};`);
   return hash.digest("hex").slice(0, 8);
 }
 
@@ -89,15 +96,23 @@ export function stripWasmNameSection(engine: Buffer<ArrayBuffer>): Buffer<ArrayB
   return stripped ? Buffer.concat(kept) : engine;
 }
 
-/** Applies verified in-place binary patches and strips the debug name section. Unmatched builds are served as they are. */
-export function patchEngineWasm(engine: Buffer<ArrayBuffer>, patches: readonly WasmBytePatch[]): Buffer<ArrayBuffer> {
+/** Applies verified in-place binary patches, strips the debug name section, and optionally appends the CVS sidecar hook. Unmatched builds are served as they are. */
+export function patchEngineWasm(
+  engine: Buffer<ArrayBuffer>,
+  patches: readonly WasmBytePatch[],
+  options?: WasmPatchOptions,
+): Buffer<ArrayBuffer> {
   for (const patch of patches) {
     const end = patch.offset + patch.bytes.length / 2;
     if (engine.length >= end && engine.toString("hex", patch.offset, end) === patch.bytes) {
       engine.set(patch.replace, patch.offset);
     }
   }
-  return stripWasmNameSection(engine);
+  const stripped = stripWasmNameSection(engine);
+  if (options?.enableCvsVehicleHook) {
+    return patchWasmWithCvsSidecar(stripped).wasm;
+  }
+  return stripped;
 }
 
 interface EngineCacheEntry {
@@ -130,11 +145,16 @@ export interface PatchedTextAsset {
 
 export type PrewarmTask =
   | { readonly kind: "text"; readonly rel: string; readonly patch: (raw: string) => string; readonly quality: number }
-  | { readonly kind: "wasm"; readonly rel: string; readonly patches: readonly WasmBytePatch[] };
+  | {
+      readonly kind: "wasm";
+      readonly rel: string;
+      readonly patches: readonly WasmBytePatch[];
+      readonly options?: WasmPatchOptions;
+    };
 
 export interface WasmArtifactCache {
   getPatchedText(file: string, patch: (raw: string) => string, quality: number): Promise<PatchedTextAsset>;
-  getPatchedWasm(file: string, patches: readonly WasmBytePatch[]): Promise<PatchedWasmAsset>;
+  getPatchedWasm(file: string, patches: readonly WasmBytePatch[], options?: WasmPatchOptions): Promise<PatchedWasmAsset>;
   prewarm(root: string, tasks: readonly PrewarmTask[]): Promise<void>;
 }
 
@@ -193,9 +213,13 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
 
   /** The patched engine, read once per file version and patch set. Its Brotli-11 copy (30% smaller than gzip, ~20 s to build)
    * is persisted atomically on disk when `engineCacheDir` is writable so restarts skip re-compressing and release raw RAM. */
-  async function loadEngine(file: string, patches: readonly WasmBytePatch[]): Promise<EngineCacheEntry> {
+  async function loadEngine(
+    file: string,
+    patches: readonly WasmBytePatch[],
+    patchOptions?: WasmPatchOptions,
+  ): Promise<EngineCacheEntry> {
     const { mtimeMs, size } = await stat(file);
-    const version = `${Math.trunc(mtimeMs)}-${size}-${patchFingerprint(patches)}`;
+    const version = `${Math.trunc(mtimeMs)}-${size}-${patchFingerprint(patches, patchOptions)}`;
     const cached = engines.get(file);
     if (cached?.version === version) return cached;
 
@@ -211,7 +235,7 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
       }
     }
 
-    const body = readFile(file).then((bytes) => patchEngineWasm(bytes, patches));
+    const body = readFile(file).then((bytes) => patchEngineWasm(bytes, patches, patchOptions));
     let entry!: EngineCacheEntry;
     const brDone = body
       .then((buf) =>
@@ -252,8 +276,8 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
       };
     },
 
-    async getPatchedWasm(file, patches) {
-      const entry = await loadEngine(file, patches);
+    async getPatchedWasm(file, patches, patchOptions) {
+      const entry = await loadEngine(file, patches, patchOptions);
       return {
         version: entry.version,
         get br() {
@@ -263,7 +287,7 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
         async readRaw() {
           if (entry.body) return await entry.body;
           if (entry.br) return new Uint8Array(await brotliDecompressAsync(entry.br));
-          return patchEngineWasm(await readFile(file), patches);
+          return patchEngineWasm(await readFile(file), patches, patchOptions);
         },
       };
     },
@@ -277,7 +301,7 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
             const entry = await loadPatchedText(f, task.patch, task.quality);
             await entry.brDone;
           } else {
-            const entry = await loadEngine(f, task.patches);
+            const entry = await loadEngine(f, task.patches, task.options);
             await entry.brDone;
           }
         } catch {

@@ -55,6 +55,8 @@ export interface WebClientProfile {
   readonly enableEcoOverlay?: boolean;
   /** Pre-connect browser CEF WebSocket early for server-side omp-cef on iOS < 27 (default: `false`). */
   readonly enableCefPreconnect?: boolean;
+  /** Enable Custom-Vehicle-Samp (CVS) WASM sidecar hook + browser vehicle loader shim (default: `false`). */
+  readonly enableCustomVehicles?: boolean;
   /** Strip upstream `cdn.samp.gg` preconnect and `notsa-sentry` meta tags (default: `true`). */
   readonly stripUpstreamTelemetry?: boolean;
   /** Extra CSS prepended before sampbridge's `.su-menu` passthrough rule. */
@@ -503,6 +505,15 @@ export const CEF_PRECONNECT_RULES: readonly TextPatchRule[] = [
   },
 ];
 
+export const CVS_ENGINE_JS_RULES: readonly TextPatchRule[] = [
+  {
+    name: "expose-wasm-cvs-bridge",
+    pattern: "wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),wasmExports",
+    replacement:
+      'wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),globalThis.__gtavlcWasm={rawExports:o.exports,exports:wasmExports,getU8:()=>HEAPU8,getU16:()=>HEAPU16,getU32:()=>HEAPU32,getF32:()=>HEAPF32,isIdle:()=>typeof Asyncify==="undefined"||!Asyncify.state},wasmExports',
+  },
+];
+
 export const BASE_ENGINE_JS_RULES: readonly TextPatchRule[] = [
   {
     name: "safari-3d-text-combining-marks",
@@ -765,6 +776,9 @@ function buildHeadInjection(profile: WebClientProfile, relayOrigin: string | nul
   if (profile.enableEcoOverlay !== false) {
     parts.push(inlineSharedShimTag("eco-mode-shim.js"));
   }
+  if (profile.enableCustomVehicles) {
+    parts.push(inlineSharedShimTag("cvs-vehicle-shim.js"));
+  }
   const extra = profile.extraHeadHtml?.({ relayOrigin }) ?? "";
   if (extra) parts.push(extra);
   return parts.join("");
@@ -803,6 +817,7 @@ export function createClientPatcher(profile: WebClientProfile): ClientPatcher {
   const engineJsRules: readonly TextPatchRule[] = [
     ...BASE_ENGINE_JS_RULES,
     ...(profile.enableCefPreconnect ? CEF_PRECONNECT_RULES : []),
+    ...(profile.enableCustomVehicles ? CVS_ENGINE_JS_RULES : []),
     ...(profile.extraEngineJsRules ?? []),
   ];
 

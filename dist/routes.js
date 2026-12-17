@@ -57,6 +57,8 @@ export function clientFileName(urlPath) {
 }
 const IMMUTABLE_PACK_RE = /^(?:fonts\.json|(?:s|a|b|fonts)\/[A-Za-z0-9._/-]+)$/;
 const SAFE_ARTWORK_MODEL_RE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:dff|txd))$/i;
+const SAFE_CVS_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:dff|txd|ifp)$/i;
+const SAFE_CVS_NICK_RE = /^[A-Za-z0-9_\[\]\(\)\$@\.=-]{1,32}$/;
 /** Returns a safe relative path when `name` is an unpatched immutable pack eligible for CDN/R2 redirect, else null. */
 function cdnPackPath(name) {
     if (!IMMUTABLE_PACK_RE.test(name) || name.includes("\\") || name.includes("\0"))
@@ -73,7 +75,8 @@ function cdnServesRequestHost(siteOrigins, requestHost) {
     const host = normalizeHostHeader(requestHost);
     return host !== null && siteOrigins.some((origin) => hostFromOrigin(origin) === host);
 }
-function buildPrewarmTasks(patcher, relayOrigin) {
+function buildPrewarmTasks(patcher, relayOrigin, enableCvsVehicleHook) {
+    const wasmOpts = enableCvsVehicleHook ? { enableCvsVehicleHook: true } : undefined;
     const tasks = [
         { kind: "text", rel: "local.html", patch: (raw) => patcher.patchLauncherHtml(raw, { relayOrigin }), quality: 5 },
         { kind: "text", rel: "sampbridge.js", patch: (raw) => patcher.patchSampBridgeJs(raw), quality: 5 },
@@ -82,11 +85,11 @@ function buildPrewarmTasks(patcher, relayOrigin) {
     ];
     const asyncifyPatches = ENGINE_PATCHES.get("client_asyncify.wasm");
     if (asyncifyPatches)
-        tasks.push({ kind: "wasm", rel: "client_asyncify.wasm", patches: asyncifyPatches });
+        tasks.push({ kind: "wasm", rel: "client_asyncify.wasm", patches: asyncifyPatches, options: wasmOpts });
     tasks.push({ kind: "text", rel: "client.js", patch: (raw) => patcher.patchEngineJs(raw), quality: 6 });
     const jspiPatches = ENGINE_PATCHES.get("client.wasm");
     if (jspiPatches)
-        tasks.push({ kind: "wasm", rel: "client.wasm", patches: jspiPatches });
+        tasks.push({ kind: "wasm", rel: "client.wasm", patches: jspiPatches, options: wasmOpts });
     return tasks;
 }
 /** Browser-client HTTP adapter: `/api/client-crash`, `/artwork` proxy, and `/game-client/*` patched static assets. */
@@ -104,6 +107,8 @@ export function createGameClientRoutes(options) {
     const proxyIpHeader = options.proxyIpHeader ?? DEFAULT_RELAY_PROXY_IP_HEADER;
     const assetsCdnOrigin = parseOrigin(options.assetsCdnOrigin);
     const artworkCdnOrigin = parseOrigin(options.artworkCdnOrigin);
+    const cvsCdnOrigin = parseOrigin(options.cvsCdnOrigin);
+    const enableCvs = Boolean(options.enableCustomVehicles ?? patcher.profile.enableCustomVehicles);
     const parsedSiteOrigin = parseOrigin(options.siteOrigin);
     const siteOrigins = parsedSiteOrigin ? [parsedSiteOrigin, ...(options.siteAltOrigins ?? [])] : [];
     const defaultArtworkCorsOrigin = parsedSiteOrigin ?? (process.env.NODE_ENV === "production" ? null : "*");
@@ -112,7 +117,40 @@ export function createGameClientRoutes(options) {
         const origin = parseOrigin(rawOrigin);
         return origin && siteOrigins.includes(origin) ? origin : defaultArtworkCorsOrigin;
     };
+    const checkPlayTicket = options.verifyPlayTicket ??
+        (playTicket ? (got, _rawIp) => sameTicket(got, playTicket) : null);
+    const resolveRelayUpstream = (c) => {
+        if (options.serviceRole !== "web")
+            return null;
+        const candidate = parseOrigin(options.relayHttpOrigin);
+        if (candidate) {
+            const reqHost = c.req.header("host")?.trim();
+            const reqProto = c.req.header("x-forwarded-proto") === "https" ? "https" : "http";
+            const selfOrigin = reqHost ? parseOrigin(`${reqProto}://${reqHost}`) : null;
+            if (!selfOrigin || selfOrigin !== candidate)
+                return candidate;
+        }
+        return "not_configured";
+    };
+    const buildUpstreamHeaders = (relayUpstream, rawIp, base) => {
+        const headers = { ...base };
+        if (relayUpstream && options.internalBridgeSecret?.trim()) {
+            const upUrl = new URL(relayUpstream);
+            const upHost = upUrl.hostname.toLowerCase();
+            const trustedTransport = upUrl.protocol === "https:" ||
+                upHost === "localhost" ||
+                upHost === "127.0.0.1" ||
+                upHost === "[::1]" ||
+                upHost.endsWith(".railway.internal");
+            if (trustedTransport) {
+                headers[proxySecretHeader] = options.internalBridgeSecret.trim();
+                headers[proxyIpHeader] = rawIp;
+            }
+        }
+        return headers;
+    };
     const artworkAllowed = createRateLimiter({ max: 120, windowMs: 60_000 });
+    const cvsAllowed = createRateLimiter({ max: 240, windowMs: 60_000 });
     const crashReportAllowed = createRateLimiter({ max: 12, windowMs: 60_000 });
     const getClientIp = options.extractClientIp ?? extractHonoClientIp;
     const toIpKey = options.clientIpKey ?? rateLimitIpKey;
@@ -129,10 +167,10 @@ export function createGameClientRoutes(options) {
         void resolvedRoot.then((root) => {
             if (!root)
                 return;
-            return artifactCache.prewarm(root, buildPrewarmTasks(patcher, options.relayOrigin));
+            return artifactCache.prewarm(root, buildPrewarmTasks(patcher, options.relayOrigin, enableCvs));
         });
     }
-    return new Hono()
+    const app = new Hono()
         .post("/api/client-crash", async (c, next) => {
         if (c.req.header("sec-fetch-site") === "cross-site")
             return c.text("Forbidden", 403);
@@ -179,9 +217,7 @@ export function createGameClientRoutes(options) {
         if (!artworkAllowed(ip))
             return c.text("Too Many Requests", 429);
         const { url, max, ticket } = c.req.valid("query");
-        const checkTicket = options.verifyPlayTicket ??
-            (playTicket ? (got, _rawIp) => sameTicket(got, playTicket) : null);
-        if (checkTicket && !checkTicket(ticket ?? "", rawIp))
+        if (checkPlayTicket && !checkPlayTicket(ticket ?? "", rawIp))
             return c.text("Forbidden", 403);
         const parsed = new URL(url);
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
@@ -198,20 +234,10 @@ export function createGameClientRoutes(options) {
         }
         if (activeArtworkFetches >= MAX_CONCURRENT_ARTWORK)
             return c.text("Service Unavailable", 503);
-        let relayUpstream = null;
-        if (options.serviceRole === "web") {
-            const candidate = parseOrigin(options.relayHttpOrigin);
-            if (candidate) {
-                const reqHost = c.req.header("host")?.trim();
-                const reqProto = c.req.header("x-forwarded-proto") === "https" ? "https" : "http";
-                const selfOrigin = reqHost ? parseOrigin(`${reqProto}://${reqHost}`) : null;
-                if (!selfOrigin || selfOrigin !== candidate) {
-                    relayUpstream = candidate;
-                }
-            }
-            if (!relayUpstream)
-                return c.text("Not Found", 404);
-        }
+        const resolvedRelay = resolveRelayUpstream(c);
+        if (resolvedRelay === "not_configured")
+            return c.text("Not Found", 404);
+        const relayUpstream = resolvedRelay;
         const target = relayUpstream
             ? new URL(`/artwork${new URL(c.req.url).search}`, relayUpstream)
             : (() => {
@@ -224,20 +250,7 @@ export function createGameClientRoutes(options) {
         if (corsOrigin)
             c.header("access-control-allow-origin", corsOrigin);
         c.header("vary", "Origin");
-        const upstreamHeaders = { "user-agent": "SAMP/0.3" };
-        if (relayUpstream && options.internalBridgeSecret?.trim()) {
-            const upUrl = new URL(relayUpstream);
-            const upHost = upUrl.hostname.toLowerCase();
-            const trustedTransport = upUrl.protocol === "https:" ||
-                upHost === "localhost" ||
-                upHost === "127.0.0.1" ||
-                upHost === "[::1]" ||
-                upHost.endsWith(".railway.internal");
-            if (trustedTransport) {
-                upstreamHeaders[proxySecretHeader] = options.internalBridgeSecret.trim();
-                upstreamHeaders[proxyIpHeader] = rawIp;
-            }
-        }
+        const upstreamHeaders = buildUpstreamHeaders(relayUpstream, rawIp, { "user-agent": "SAMP/0.3" });
         activeArtworkFetches += 1;
         let res;
         try {
@@ -357,7 +370,7 @@ export function createGameClientRoutes(options) {
             }
             const enginePatches = ENGINE_PATCHES.get(name);
             if (enginePatches) {
-                const asset = await artifactCache.getPatchedWasm(file, enginePatches);
+                const asset = await artifactCache.getPatchedWasm(file, enginePatches, enableCvs ? { enableCvsVehicleHook: true } : undefined);
                 c.header("vary", "accept-encoding");
                 if (asset.br && acceptsBr) {
                     return c.body(asset.br, 200, { "content-type": "application/wasm", "content-encoding": "br" });
@@ -378,4 +391,155 @@ export function createGameClientRoutes(options) {
             return c.text("Not found", 404);
         }
     });
+    if (enableCvs) {
+        const proxyCvsText = async (c, upstreamPath, method = "GET", body) => {
+            const rawIp = getClientIp(c);
+            if (!cvsAllowed(toIpKey(rawIp)))
+                return c.text("Too Many Requests", 429);
+            const ticket = c.req.query("ticket") ?? "";
+            if (checkPlayTicket && !checkPlayTicket(ticket, rawIp))
+                return c.text("Forbidden", 403);
+            const resolvedRelay = resolveRelayUpstream(c);
+            if (resolvedRelay === "not_configured")
+                return c.text("Not Found", 404);
+            const relayUpstream = resolvedRelay;
+            const target = relayUpstream
+                ? new URL(`/cvs${upstreamPath}`, relayUpstream)
+                : new URL(upstreamPath, `http://${sampHost}:${sampPort}`);
+            const corsOrigin = artworkCorsOrigin(c.req.header("origin"));
+            if (corsOrigin)
+                c.header("access-control-allow-origin", corsOrigin);
+            c.header("vary", "Origin");
+            c.header("cache-control", noStore);
+            const headers = buildUpstreamHeaders(relayUpstream, rawIp, {
+                "user-agent": "SAMP-CVS-Web/1",
+                ...(body !== undefined ? { "content-type": "text/plain" } : {}),
+            });
+            try {
+                const res = await fetch(target, {
+                    method,
+                    headers,
+                    body,
+                    redirect: "error",
+                    signal: AbortSignal.timeout(5_000),
+                });
+                const text = await res.text();
+                if (res.status === 404)
+                    return c.text("Not Found", 404);
+                if (!res.ok)
+                    return c.body(null, 502);
+                return c.text(text, 200);
+            }
+            catch {
+                return c.body(null, 502);
+            }
+        };
+        app
+            .get("/cvs/connect", async (c) => {
+            const n = c.req.query("n") ?? "";
+            if (!SAFE_CVS_NICK_RE.test(n))
+                return c.text("Bad Request", 400);
+            return await proxyCvsText(c, `/connect?n=${encodeURIComponent(n)}`);
+        })
+            .get("/cvs/manifest", async (c) => await proxyCvsText(c, "/manifest"))
+            .get("/cvs/vehicles", async (c) => {
+            const n = c.req.query("n") ?? "";
+            if (n && !SAFE_CVS_NICK_RE.test(n))
+                return c.text("Bad Request", 400);
+            return await proxyCvsText(c, n ? `/vehicles?n=${encodeURIComponent(n)}` : "/vehicles");
+        })
+            .post("/cvs/progress", bodyCap(65_536), async (c) => {
+            const n = c.req.query("n") ?? "";
+            const phase = c.req.query("phase") ?? "3";
+            if (!SAFE_CVS_NICK_RE.test(n) || !/^[0-9]{1,2}$/.test(phase))
+                return c.text("Bad Request", 400);
+            const body = await c.req.text();
+            return await proxyCvsText(c, `/progress?n=${encodeURIComponent(n)}&phase=${phase}`, "POST", body);
+        })
+            .get("/cvs/files/:name", async (c) => {
+            const name = c.req.param("name");
+            if (!SAFE_CVS_FILE_RE.test(name))
+                return c.text("Bad Request", 400);
+            const rawIp = getClientIp(c);
+            if (!cvsAllowed(toIpKey(rawIp)))
+                return c.text("Too Many Requests", 429);
+            const ticket = c.req.query("ticket") ?? "";
+            if (checkPlayTicket && !checkPlayTicket(ticket, rawIp))
+                return c.text("Forbidden", 403);
+            const corsOrigin = artworkCorsOrigin(c.req.header("origin"));
+            if (corsOrigin)
+                c.header("access-control-allow-origin", corsOrigin);
+            c.header("vary", "Origin");
+            if (cvsCdnOrigin) {
+                c.header("cross-origin-resource-policy", "cross-origin");
+                c.header("cache-control", "public, max-age=3600");
+                return c.redirect(`${cvsCdnOrigin}/cvs/files/${encodeURIComponent(name)}`, 302);
+            }
+            if (activeArtworkFetches >= MAX_CONCURRENT_ARTWORK)
+                return c.text("Service Unavailable", 503);
+            const resolvedRelay = resolveRelayUpstream(c);
+            if (resolvedRelay === "not_configured")
+                return c.text("Not Found", 404);
+            const relayUpstream = resolvedRelay;
+            const target = relayUpstream
+                ? new URL(`/cvs/files/${encodeURIComponent(name)}`, relayUpstream)
+                : new URL(`/files/${encodeURIComponent(name)}`, `http://${sampHost}:${sampPort}`);
+            const headers = buildUpstreamHeaders(relayUpstream, rawIp, { "user-agent": "SAMP-CVS-Web/1" });
+            activeArtworkFetches += 1;
+            let res;
+            try {
+                res = await fetch(target, { headers, redirect: "error", signal: AbortSignal.timeout(10_000) });
+            }
+            catch {
+                activeArtworkFetches -= 1;
+                return c.body(null, 502);
+            }
+            if (!res.ok || !res.body) {
+                activeArtworkFetches -= 1;
+                void res.body?.cancel();
+                return c.body(null, res.status === 404 ? 404 : 502);
+            }
+            let sent = 0;
+            let released = false;
+            const release = () => {
+                if (!released) {
+                    released = true;
+                    activeArtworkFetches = Math.max(0, activeArtworkFetches - 1);
+                }
+            };
+            const reader = res.body.getReader();
+            const capped = new ReadableStream({
+                async pull(controller) {
+                    try {
+                        const { done, value } = await reader.read();
+                        if (done) {
+                            release();
+                            controller.close();
+                            return;
+                        }
+                        sent += value.length;
+                        if (sent > maxArtworkBytes) {
+                            release();
+                            void reader.cancel();
+                            controller.error(new Error(`larger than ${maxArtworkBytes} bytes`));
+                            return;
+                        }
+                        controller.enqueue(value);
+                    }
+                    catch (error) {
+                        release();
+                        controller.error(error);
+                    }
+                },
+                cancel() {
+                    release();
+                    return reader.cancel();
+                },
+            });
+            c.header("cross-origin-resource-policy", "cross-origin");
+            c.header("cache-control", "public, max-age=3600");
+            return c.body(capped, 200, { "content-type": "application/octet-stream" });
+        });
+    }
+    return app;
 }

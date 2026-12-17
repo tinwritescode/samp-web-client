@@ -47,6 +47,8 @@ export interface WebClientProfile {
     readonly enableEcoOverlay?: boolean;
     /** Pre-connect browser CEF WebSocket early for server-side omp-cef on iOS < 27 (default: `false`). */
     readonly enableCefPreconnect?: boolean;
+    /** Enable Custom-Vehicle-Samp (CVS) WASM sidecar hook + browser vehicle loader shim (default: `false`). */
+    readonly enableCustomVehicles?: boolean;
     /** Strip upstream `cdn.samp.gg` preconnect and `notsa-sentry` meta tags (default: `true`). */
     readonly stripUpstreamTelemetry?: boolean;
     /** Extra CSS prepended before sampbridge's `.su-menu` passthrough rule. */
@@ -92,6 +94,7 @@ export declare const DEFAULT_BOOT_THEME = "<style>\n#boot{--boot-fg:#f6f0ff;--bo
 export declare const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[];
 export declare const BASE_SAMP_BRIDGE_RULES: readonly TextPatchRule[];
 export declare const CEF_PRECONNECT_RULES: readonly TextPatchRule[];
+export declare const CVS_ENGINE_JS_RULES: readonly TextPatchRule[];
 export declare const BASE_ENGINE_JS_RULES: readonly TextPatchRule[];
 export declare function silenceRadioManifest(json: string): string;
 /** Creates a reusable browser-client patcher bound to a game-mode profile (DayS, GTAVLC, etc.). */
