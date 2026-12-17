@@ -591,7 +591,11 @@
     const u16 = wasm.getU16();
     let changed = false;
 
-    // 1. Prune stale bindings when vehicles stream out or change clump
+    // 1. Prune stale bindings when vehicles stream out, despawn, or were misbound before the real car streamed in
+    const vehByVid = new Map();
+    for (const v of state.vehicles) vehByVid.set(v.vid, v);
+
+    const boundVids = new Set();
     for (const [vehPtr, b] of Array.from(state.bound.entries())) {
       const idx = Math.trunc((vehPtr - objs) / ABI.VEHICLE_STRIDE);
       const alive =
@@ -603,54 +607,82 @@
       if (!alive) {
         state.bound.delete(vehPtr);
         changed = true;
+        continue;
       }
+      const v = vehByVid.get(b.vid);
+      if (!v || v.custom !== b.custom) {
+        rebuildVehicle(wasm, vehPtr, b.base, null);
+        state.bound.delete(vehPtr);
+        changed = true;
+        continue;
+      }
+      const [bx, by, bz] = readVehiclePos(wasm, vehPtr);
+      const curD2 = (bx - v.x) * (bx - v.x) + (by - v.y) * (by - v.y) + (bz - v.z) * (bz - v.z);
+      if (curD2 > 4.0) {
+        let betterFree = false;
+        for (let i = 0; i < size; i++) {
+          if ((u8[flagsPtr + i] & 0x80) !== 0) continue;
+          const candPtr = (objs + i * ABI.VEHICLE_STRIDE) >>> 0;
+          if (state.bound.has(candPtr)) continue;
+          if (u16[(candPtr + ABI.OFF_ENT_MODEL_INDEX) >> 1] !== b.base) continue;
+          if (!u32[(candPtr + ABI.OFF_ENT_RW_OBJECT) >> 2]) continue;
+          const [cx, cy, cz] = readVehiclePos(wasm, candPtr);
+          const candD2 = (cx - v.x) * (cx - v.x) + (cy - v.y) * (cy - v.y) + (cz - v.z) * (cz - v.z);
+          if (candD2 < MATCH_RADIUS_SQ && candD2 < curD2 * 0.25) {
+            betterFree = true;
+            break;
+          }
+        }
+        if (betterFree) {
+          rebuildVehicle(wasm, vehPtr, b.base, null);
+          state.bound.delete(vehPtr);
+          changed = true;
+          continue;
+        }
+      }
+      boundVids.add(b.vid);
     }
 
-    // 2. Match server-reported CVS vehicles to streamed CVehicle pool slots by model + position
-    for (const v of state.vehicles) {
-      const model = state.models.get(v.custom);
-      if (!model) continue;
+    // 2. Match server-reported CVS vehicles to streamed CVehicle pool slots by closest (model, pos) pair
+    const cands = [];
+    for (let i = 0; i < size; i++) {
+      const flag = u8[flagsPtr + i];
+      if ((flag & 0x80) !== 0) continue;
+      const vehPtr = (objs + i * ABI.VEHICLE_STRIDE) >>> 0;
+      if (state.bound.has(vehPtr)) continue;
+      if (!u32[(vehPtr + ABI.OFF_ENT_RW_OBJECT) >> 2]) continue;
+      const modelIdx = u16[(vehPtr + ABI.OFF_ENT_MODEL_INDEX) >> 1];
+      const [vx, vy, vz] = readVehiclePos(wasm, vehPtr);
 
-      let bestVeh = 0;
-      let bestFlag = 0;
-      let bestD2 = MATCH_RADIUS_SQ;
-
-      for (let i = 0; i < size; i++) {
-        const flag = u8[flagsPtr + i];
-        if ((flag & 0x80) !== 0) continue;
-        const vehPtr = (objs + i * ABI.VEHICLE_STRIDE) >>> 0;
-        const modelIdx = u16[(vehPtr + ABI.OFF_ENT_MODEL_INDEX) >> 1];
-        if (modelIdx !== model.base) continue;
-        if (!u32[(vehPtr + ABI.OFF_ENT_RW_OBJECT) >> 2]) continue;
-
-        const existing = state.bound.get(vehPtr);
-        if (existing && existing.custom === v.custom) {
-          bestVeh = 0;
-          break;
-        }
-        const [vx, vy, vz] = readVehiclePos(wasm, vehPtr);
+      for (const v of state.vehicles) {
+        if (boundVids.has(v.vid)) continue;
+        const model = state.models.get(v.custom);
+        if (!model || model.base !== modelIdx) continue;
         const dx = vx - v.x;
         const dy = vy - v.y;
         const dz = vz - v.z;
         const d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < bestD2) {
-          bestD2 = d2;
-          bestVeh = vehPtr;
-          bestFlag = flag;
+        if (d2 < MATCH_RADIUS_SQ) {
+          cands.push({ d2, vehPtr, flag, v, model });
         }
       }
+    }
 
-      if (!bestVeh) continue;
-      const lm = ensureModelLoaded(wasm, model);
+    cands.sort((a, b) => a.d2 - b.d2);
+
+    for (const c of cands) {
+      if (state.bound.has(c.vehPtr) || boundVids.has(c.v.vid)) continue;
+      const lm = ensureModelLoaded(wasm, c.model);
       if (!lm) continue;
-      const clump = rebuildVehicle(wasm, bestVeh, model.base, lm);
+      const clump = rebuildVehicle(wasm, c.vehPtr, c.model.base, lm);
       if (clump) {
-        state.bound.set(bestVeh, {
-          vid: v.vid,
-          custom: model.id,
-          base: model.base,
+        boundVids.add(c.v.vid);
+        state.bound.set(c.vehPtr, {
+          vid: c.v.vid,
+          custom: c.model.id,
+          base: c.model.base,
           clump,
-          flag: bestFlag,
+          flag: c.flag,
           cmi: lm.cmi,
         });
         changed = true;
