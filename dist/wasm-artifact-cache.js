@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import path from "node:path";
 import { promisify } from "node:util";
 import { brotliCompress, brotliDecompress, constants } from "node:zlib";
+import { CVS_WASM_HOOK_VERSION, patchWasmWithCvsSidecar } from "./wasm-cvs-hook.js";
 const brotliCompressAsync = promisify(brotliCompress);
 const brotliDecompressAsync = promisify(brotliDecompress);
 // Verified in-place patches found with `wasm-objdump -d` against the shipped engine builds:
@@ -21,10 +22,12 @@ export const ENGINE_PATCHES = new Map([
             { offset: 0x275063, bytes: "231041024604402311231128", replace: [0x0f, 0x01] },
         ]],
 ]);
-function patchFingerprint(patches) {
+function patchFingerprint(patches, options) {
     const hash = createHash("sha256");
     for (const patch of patches)
         hash.update(`${patch.offset}:${patch.bytes}:${patch.replace.join(",")};`);
+    if (options?.enableCvsVehicleHook)
+        hash.update(`cvs:${CVS_WASM_HOOK_VERSION};`);
     return hash.digest("hex").slice(0, 8);
 }
 /** Strips trailing/embedded WebAssembly custom "name" debug sections (~1.2 MB) while preserving valid modules intact. */
@@ -83,15 +86,19 @@ export function stripWasmNameSection(engine) {
     }
     return stripped ? Buffer.concat(kept) : engine;
 }
-/** Applies verified in-place binary patches and strips the debug name section. Unmatched builds are served as they are. */
-export function patchEngineWasm(engine, patches) {
+/** Applies verified in-place binary patches, strips the debug name section, and optionally appends the CVS sidecar hook. Unmatched builds are served as they are. */
+export function patchEngineWasm(engine, patches, options) {
     for (const patch of patches) {
         const end = patch.offset + patch.bytes.length / 2;
         if (engine.length >= end && engine.toString("hex", patch.offset, end) === patch.bytes) {
             engine.set(patch.replace, patch.offset);
         }
     }
-    return stripWasmNameSection(engine);
+    const stripped = stripWasmNameSection(engine);
+    if (options?.enableCvsVehicleHook) {
+        return patchWasmWithCvsSidecar(stripped).wasm;
+    }
+    return stripped;
 }
 async function persistBrotliAndPrune(cacheDir, cacheFile, base, cacheName, br) {
     try {
@@ -138,9 +145,9 @@ export function createWasmArtifactCache(options = {}) {
     }
     /** The patched engine, read once per file version and patch set. Its Brotli-11 copy (30% smaller than gzip, ~20 s to build)
      * is persisted atomically on disk when `engineCacheDir` is writable so restarts skip re-compressing and release raw RAM. */
-    async function loadEngine(file, patches) {
+    async function loadEngine(file, patches, patchOptions) {
         const { mtimeMs, size } = await stat(file);
-        const version = `${Math.trunc(mtimeMs)}-${size}-${patchFingerprint(patches)}`;
+        const version = `${Math.trunc(mtimeMs)}-${size}-${patchFingerprint(patches, patchOptions)}`;
         const cached = engines.get(file);
         if (cached?.version === version)
             return cached;
@@ -155,7 +162,7 @@ export function createWasmArtifactCache(options = {}) {
                 return entry;
             }
         }
-        const body = readFile(file).then((bytes) => patchEngineWasm(bytes, patches));
+        const body = readFile(file).then((bytes) => patchEngineWasm(bytes, patches, patchOptions));
         let entry;
         const brDone = body
             .then((buf) => brotliCompressAsync(buf, {
@@ -191,8 +198,8 @@ export function createWasmArtifactCache(options = {}) {
                 readRaw: () => entry.body,
             };
         },
-        async getPatchedWasm(file, patches) {
-            const entry = await loadEngine(file, patches);
+        async getPatchedWasm(file, patches, patchOptions) {
+            const entry = await loadEngine(file, patches, patchOptions);
             return {
                 version: entry.version,
                 get br() {
@@ -204,7 +211,7 @@ export function createWasmArtifactCache(options = {}) {
                         return await entry.body;
                     if (entry.br)
                         return new Uint8Array(await brotliDecompressAsync(entry.br));
-                    return patchEngineWasm(await readFile(file), patches);
+                    return patchEngineWasm(await readFile(file), patches, patchOptions);
                 },
             };
         },
@@ -219,7 +226,7 @@ export function createWasmArtifactCache(options = {}) {
                         await entry.brDone;
                     }
                     else {
-                        const entry = await loadEngine(f, task.patches);
+                        const entry = await loadEngine(f, task.patches, task.options);
                         await entry.brDone;
                     }
                 }

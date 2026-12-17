@@ -6,6 +6,7 @@ export {
   BASE_LAUNCHER_HTML_RULES,
   BASE_SAMP_BRIDGE_RULES,
   CEF_PRECONNECT_RULES,
+  CVS_ENGINE_JS_RULES,
   cefPagePattern,
   createClientPatcher,
   createShimLoader,
@@ -44,4 +45,11 @@ export {
   type PrewarmTask,
   type WasmArtifactCache,
   type WasmBytePatch,
+  type WasmPatchOptions,
 } from "./wasm-artifact-cache.js";
+export {
+  CVS_WASM_ABI,
+  CVS_WASM_HOOK_VERSION,
+  patchWasmWithCvsSidecar,
+  type CvsWasmPatchResult,
+} from "./wasm-cvs-hook.js";

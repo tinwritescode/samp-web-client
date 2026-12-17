@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -10,7 +11,11 @@ import {
   cp1258,
   createClientPatcher,
   createGameClientRoutes,
+  CVS_WASM_ABI,
+  ENGINE_PATCHES,
   isGameClientAvailable,
+  patchEngineWasm,
+  patchWasmWithCvsSidecar,
   stripWasmNameSection,
   verifyPatchRules,
   type ClientCrashLogEntry,
@@ -189,8 +194,108 @@ describe("createGameClientRoutes", () => {
       assert.equal(okCrashRes.status, 204);
       assert.equal(crashes.length, 1);
       assert.equal(crashes[0]?.message, "failed ticket=[redacted] token=[redacted]");
+
+      // /cvs/* routes are NOT exposed when enableCustomVehicles is off
+      const cvsDisabledRes = await app.request("http://main.example/cvs/manifest");
+      assert.equal(cvsDisabledRes.status, 404);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("proxies /cvs/* routes with ticket auth, safe filenames, CDN redirect, and progress forwarding", async () => {
+    const receivedProgress: Array<{ url: string; body: string }> = [];
+    const sampleDff = Buffer.from([0x10, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0xff, 0x03, 0x18, 1, 2, 3, 4]);
+    const mockCvs = createServer((req, res) => {
+      const u = req.url ?? "";
+      if (req.method === "GET" && u.startsWith("/connect?")) {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("1");
+      } else if (req.method === "GET" && u === "/manifest") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("M|40001|411|car.dff|car.txd|16|16|0|0||0|0|0|0|0|0|0|0|0|0|0|0\n");
+      } else if (req.method === "GET" && u.startsWith("/vehicles")) {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("V|12|40001|100.00|200.00|15.00\n");
+      } else if (req.method === "GET" && u === "/files/car.dff") {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(sampleDff);
+      } else if (req.method === "POST" && u.startsWith("/progress")) {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          receivedProgress.push({ url: u, body: Buffer.concat(chunks).toString("utf8") });
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end("OK");
+        });
+      } else {
+        res.writeHead(404);
+        res.end("");
+      }
+    });
+    await new Promise<void>((resolve) => mockCvs.listen(0, "127.0.0.1", () => resolve()));
+    const addr = mockCvs.address();
+    assert.ok(addr && typeof addr !== "string");
+    try {
+      const app = createGameClientRoutes({
+        profile: { ...SAMPLE_PROFILE, enableCustomVehicles: true },
+        gameDir: null,
+        sampHost: "127.0.0.1",
+        sampPort: addr.port,
+        playTicket: "tkt-secret",
+        noStore: "no-store",
+        siteOrigin: "https://main.example",
+      });
+
+      // Missing ticket rejected
+      assert.equal((await app.request("http://main.example/cvs/manifest")).status, 403);
+
+      // Valid ticket proxies all 5 CVS endpoints
+      const connRes = await app.request("http://main.example/cvs/connect?n=Test_Player&ticket=tkt-secret");
+      assert.equal(connRes.status, 200);
+      assert.equal(await connRes.text(), "1");
+
+      const manRes = await app.request("http://main.example/cvs/manifest?ticket=tkt-secret");
+      assert.equal(manRes.status, 200);
+      assert.ok((await manRes.text()).includes("M|40001|411|car.dff|car.txd"));
+
+      const vehRes = await app.request("http://main.example/cvs/vehicles?n=Test_Player&ticket=tkt-secret");
+      assert.equal(vehRes.status, 200);
+      assert.ok((await vehRes.text()).includes("V|12|40001|"));
+
+      const fileRes = await app.request("http://main.example/cvs/files/car.dff?ticket=tkt-secret");
+      assert.equal(fileRes.status, 200);
+      assert.deepEqual(Buffer.from(await fileRes.arrayBuffer()), sampleDff);
+
+      // Invalid filenames blocked
+      assert.equal((await app.request("http://main.example/cvs/files/evil.exe?ticket=tkt-secret")).status, 400);
+      assert.equal((await app.request("http://main.example/cvs/files/..%2fetc%2fpasswd?ticket=tkt-secret")).status, 400);
+
+      // Progress POST forwarded faithfully
+      const progRes = await app.request("http://main.example/cvs/progress?n=Test_Player&phase=3&ticket=tkt-secret", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "3|2|2|0.00\n",
+      });
+      assert.equal(progRes.status, 200);
+      assert.equal(receivedProgress.length, 1);
+      assert.equal(receivedProgress[0]?.url, "/progress?n=Test_Player&phase=3");
+      assert.equal(receivedProgress[0]?.body, "3|2|2|0.00\n");
+
+      // Optional CDN redirect for /cvs/files/:name
+      const cdnApp = createGameClientRoutes({
+        profile: { ...SAMPLE_PROFILE, enableCustomVehicles: true },
+        gameDir: null,
+        sampHost: "127.0.0.1",
+        sampPort: addr.port,
+        noStore: "no-store",
+        cvsCdnOrigin: "https://cdn.example",
+      });
+      const redirRes = await cdnApp.request("http://main.example/cvs/files/car.dff");
+      assert.equal(redirRes.status, 302);
+      assert.equal(redirRes.headers.get("location"), "https://cdn.example/cvs/files/car.dff");
+    } finally {
+      await new Promise<void>((resolve) => mockCvs.close(() => resolve()));
     }
   });
 
@@ -225,6 +330,23 @@ describe("createGameClientRoutes", () => {
   });
 });
 
+describe("patchWasmWithCvsSidecar", () => {
+  test("fails closed on unmatched/synthetic WASM without mutating bytes", () => {
+    const tiny = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const res = patchWasmWithCvsSidecar(tiny);
+    assert.equal(res.kind, "skipped");
+    assert.equal(res.wasm, tiny);
+  });
+
+  test("createClientPatcher injects cvs-vehicle-shim and exposes WASM bridge when enableCustomVehicles is true", () => {
+    const patcher = createClientPatcher({ ...SAMPLE_PROFILE, enableCustomVehicles: true });
+    const html = patcher.patchLauncherHtml("<html><head><title>SA-MP</title></head><body></body></html>");
+    assert.ok(html.includes('data-gtavlc-shim="cvs-vehicle-shim.js"'));
+    assert.equal(patcher.patchLauncherHtml(html), html);
+    assert.ok(patcher.engineJsRules.some((r) => r.name === "expose-wasm-cvs-bridge"));
+  });
+});
+
 const realClientDir = process.env.SAMP_CLIENT_DIR ?? path.join(os.homedir(), "Coding/side/dayz-samp-runtime/client");
 if (existsSync(path.join(realClientDir, "local.html"))) {
   describe("real upstream client rules", () => {
@@ -232,6 +354,7 @@ if (existsSync(path.join(realClientDir, "local.html"))) {
       const patcher = createClientPatcher({
         ...SAMPLE_PROFILE,
         enableCefPreconnect: true,
+        enableCustomVehicles: true,
       });
 
       const localHtml = await readFile(path.join(realClientDir, "local.html"), "utf8");
@@ -261,6 +384,103 @@ if (existsSync(path.join(realClientDir, "local.html"))) {
         return true;
       });
       assert.deepEqual(unmatchedInBoth, []);
+    });
+
+    test("patches both real client.wasm and client_asyncify.wasm with valid CVS sidecar and executes hooks live", async () => {
+      for (const fileName of ["client.wasm", "client_asyncify.wasm"] as const) {
+        const raw = await readFile(path.join(realClientDir, fileName));
+        const patches = ENGINE_PATCHES.get(fileName) ?? [];
+        const patched = patchEngineWasm(Buffer.from(raw), patches, { enableCvsVehicleHook: true });
+
+        // Must pass engine's WebAssembly validator and compile cleanly
+        assert.equal(WebAssembly.validate(patched), true, `${fileName} failed WebAssembly.validate`);
+        const mod = await WebAssembly.compile(patched);
+        const exportNames = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+        for (const req of [
+          "cvs_malloc",
+          "cvs_free",
+          "cvs_find_txd_slot",
+          "cvs_add_txd_slot",
+          "cvs_load_txd",
+          "cvs_read_clump",
+          "cvs_frame_update_objects",
+          "cvs_set_state",
+          "cvs_get_state",
+          "cvs_vcall1",
+          "cvs_vcall2",
+          "cvs_hook_prerender",
+          "cvs_hook_render",
+        ]) {
+          assert.ok(exportNames.has(req), `${fileName} missing export ${req}`);
+        }
+
+        // Instantiate with stub imports + real linear memory to live-execute our injected hook bytecode
+        const memory = new WebAssembly.Memory({ initial: 2048, maximum: 16384 });
+        const imports: Record<string, Record<string, WebAssembly.ImportValue>> = {};
+        for (const imp of WebAssembly.Module.imports(mod)) {
+          const ns = (imports[imp.module] ??= {});
+          if (imp.kind === "memory") {
+            ns[imp.name] = memory;
+          } else if (imp.kind === "function") {
+            ns[imp.name] = () => 0;
+          }
+        }
+        const inst = await WebAssembly.instantiate(mod, imports);
+        const ex = inst.exports as unknown as {
+          cvs_set_state(ptr: number): void;
+          cvs_get_state(): number;
+          cvs_vcall1(tidx: number, a0: number): number;
+          cvs_vcall2(tidx: number, a0: number, a1: number): number;
+          cvs_hook_prerender(...args: bigint[]): bigint;
+          cvs_hook_render(...args: bigint[]): bigint;
+        };
+
+        // 1. State global round-trip
+        const statePtr = 0x02000000;
+        assert.equal(ex.cvs_get_state(), 0);
+        ex.cvs_set_state(statePtr);
+        assert.equal(ex.cvs_get_state(), statePtr);
+
+        // 2. Live execution of cvs_hook_prerender & cvs_hook_render:
+        // Use table[5381] (func[483] -> returns 0i64, harmless CBaseModelInfo::AsAtomicModelInfoPtr returning NULL)
+        const u32 = new Uint32Array(memory.buffer);
+        const miArrayPtr = 0x02010000;
+        const fakeVtPtr = 0x02020000;
+        const fakeVehPtr = 0x02030000;
+        const fakeClump = 0x02040000;
+        const origMi = 0x02050000;
+        const customMi = 0x02060000;
+        const baseId = 411;
+
+        u32[CVS_WASM_ABI.addrModelInfoPtrsPtr >> 2] = miArrayPtr;
+        u32[(miArrayPtr + baseId * 4) >> 2] = origMi;
+        u32[fakeVehPtr >> 2] = fakeVtPtr;
+        u32[(fakeVehPtr + CVS_WASM_ABI.offEntityRwObject) >> 2] = fakeClump;
+
+        // Populate CvsHookState: 1 hooked vtable (origPre=5381, origRen=5381) + 1 bound vehicle
+        u32[statePtr >> 2] = CVS_WASM_ABI.addrModelInfoPtrsPtr;
+        u32[(statePtr + 4) >> 2] = 1;
+        u32[(statePtr + 8) >> 2] = 1;
+        u32[(statePtr + 12) >> 2] = CVS_WASM_ABI.offEntityRwObject;
+        u32[(statePtr + CVS_WASM_ABI.stateOffVtables) >> 2] = fakeVtPtr;
+        u32[(statePtr + CVS_WASM_ABI.stateOffVtables + 4) >> 2] = 5381;
+        u32[(statePtr + CVS_WASM_ABI.stateOffVtables + 8) >> 2] = 5381;
+        u32[(statePtr + CVS_WASM_ABI.stateOffBound) >> 2] = fakeVehPtr;
+        u32[(statePtr + CVS_WASM_ABI.stateOffBound + 4) >> 2] = fakeClump;
+        u32[(statePtr + CVS_WASM_ABI.stateOffBound + 8) >> 2] = baseId;
+        u32[(statePtr + CVS_WASM_ABI.stateOffBound + 12) >> 2] = customMi;
+
+        const zeros15 = Array.from({ length: 15 }, () => 0n);
+        assert.equal(ex.cvs_hook_prerender(BigInt(fakeVehPtr), ...zeros15), 0n);
+        assert.equal(ex.cvs_hook_render(BigInt(fakeVehPtr), ...zeros15), 0n);
+        // After matched hook call returns, ms_modelInfoPtrs[411] MUST be cleanly restored to origMi
+        assert.equal(u32[(miArrayPtr + baseId * 4) >> 2], origMi);
+
+        // Indirect call via appended Table[0] slots (9429 & 9430) through cvs_vcall1
+        assert.equal(ex.cvs_vcall1(CVS_WASM_ABI.hookPreRenderTableIdx, fakeVehPtr), 0);
+        assert.equal(ex.cvs_vcall1(CVS_WASM_ABI.hookRenderTableIdx, fakeVehPtr), 0);
+        assert.equal(u32[(miArrayPtr + baseId * 4) >> 2], origMi);
+      }
     });
   });
 }

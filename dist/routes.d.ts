@@ -43,6 +43,10 @@ export interface GameClientOptions {
     readonly assetsCdnOrigin?: string | null;
     /** Optional CDN/R2 origin to 302-redirect custom `.dff`/`.txd` models (`/artwork`). */
     readonly artworkCdnOrigin?: string | null;
+    /** Enable Custom-Vehicle-Samp (CVS) WASM sidecar hook + `/cvs/*` proxy routes (defaults to `profile.enableCustomVehicles ?? false`). */
+    readonly enableCustomVehicles?: boolean;
+    /** Optional CDN/R2 origin to 302-redirect `/cvs/files/:name` (`.dff`/`.txd`/`.ifp`). */
+    readonly cvsCdnOrigin?: string | null;
     readonly sampHost: string;
     readonly sampPort: number;
     readonly playTicket?: string | null;

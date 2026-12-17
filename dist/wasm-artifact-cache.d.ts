@@ -3,11 +3,15 @@ export interface WasmBytePatch {
     readonly bytes: string;
     readonly replace: readonly number[];
 }
+export interface WasmPatchOptions {
+    /** Append the Custom-Vehicle-Samp (CVS) WASM sidecar exports and pure-WASM PreRender/Render hooks. */
+    readonly enableCvsVehicleHook?: boolean;
+}
 export declare const ENGINE_PATCHES: Map<string, readonly WasmBytePatch[]>;
 /** Strips trailing/embedded WebAssembly custom "name" debug sections (~1.2 MB) while preserving valid modules intact. */
 export declare function stripWasmNameSection(engine: Buffer<ArrayBuffer>): Buffer<ArrayBuffer>;
-/** Applies verified in-place binary patches and strips the debug name section. Unmatched builds are served as they are. */
-export declare function patchEngineWasm(engine: Buffer<ArrayBuffer>, patches: readonly WasmBytePatch[]): Buffer<ArrayBuffer>;
+/** Applies verified in-place binary patches, strips the debug name section, and optionally appends the CVS sidecar hook. Unmatched builds are served as they are. */
+export declare function patchEngineWasm(engine: Buffer<ArrayBuffer>, patches: readonly WasmBytePatch[], options?: WasmPatchOptions): Buffer<ArrayBuffer>;
 export interface PatchedWasmAsset {
     readonly version: string;
     readonly br: Uint8Array<ArrayBuffer> | null;
@@ -29,10 +33,11 @@ export type PrewarmTask = {
     readonly kind: "wasm";
     readonly rel: string;
     readonly patches: readonly WasmBytePatch[];
+    readonly options?: WasmPatchOptions;
 };
 export interface WasmArtifactCache {
     getPatchedText(file: string, patch: (raw: string) => string, quality: number): Promise<PatchedTextAsset>;
-    getPatchedWasm(file: string, patches: readonly WasmBytePatch[]): Promise<PatchedWasmAsset>;
+    getPatchedWasm(file: string, patches: readonly WasmBytePatch[], options?: WasmPatchOptions): Promise<PatchedWasmAsset>;
     prewarm(root: string, tasks: readonly PrewarmTask[]): Promise<void>;
 }
 export declare function createWasmArtifactCache(options?: {
