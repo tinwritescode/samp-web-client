@@ -78,6 +78,7 @@ export interface ClientPatcher {
   patchSampBridgeJs(js: string): string;
   patchEngineJs(js: string): string;
   silenceRadioManifest(json: string): string;
+  stripCustomImgManifest(json: string): string;
 }
 
 function escapeRegex(value: string): string {
@@ -254,6 +255,15 @@ const HEAD_MARKER = "<!--gtavlc-head-->";
 const LEGACY_HEAD_START = "<style>\n#boot{--boot-fg:#f6f0ff;";
 const LEGACY_HEAD_END = '<script async src="/posthog.js"></script>';
 
+// Shared inline iOS/iPadOS detection expressions (covers iPhone/iPad/iPod and iPadOS Desktop Mode where
+// navigator.platform === "MacIntel" with maxTouchPoints > 1 and `(pointer: coarse)` may be false).
+const IS_IOS_EXPR =
+  '(/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform==="MacIntel"&&(navigator.maxTouchPoints||0)>1)';
+const IS_IOS_SAFE_EXPR =
+  '(typeof navigator<"u"&&(/iPhone|iPad|iPod/.test(navigator.userAgent||"")||navigator.platform==="MacIntel"&&(navigator.maxTouchPoints||0)>1))';
+const IS_TOUCH_OR_IOS_EXPR = `(matchMedia("(pointer: coarse)").matches||${IS_IOS_EXPR})`;
+const IS_TOUCH_OR_IOS_SAFE_EXPR = `((typeof matchMedia==="function"&&matchMedia("(pointer: coarse)").matches)||${IS_IOS_SAFE_EXPR})`;
+
 // Replaces any prior injected head block (marked or legacy synced local.html) so re-patching never duplicates overlays.
 function replaceLauncherHead(html: string, injection: string): string {
   const headEnd = html.indexOf("</head>");
@@ -322,7 +332,74 @@ export const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[] = [
   {
     name: "mobile-prefetch-cap",
     pattern: /async function va\(e\)\{if\(!Ae\|\|q\.get\("prefetch"\)==="0"\)return;const n=16,s=(?:2|16|matchMedia\("\(pointer: coarse\)"\)\.matches\?2:16);/,
-    replacement: 'async function va(e){if(!Ae||q.get("prefetch")==="0")return;const n=16,s=matchMedia("(pointer: coarse)").matches?2:16;',
+    replacement: `async function va(e){if(!Ae||q.get("prefetch")==="0"||(${IS_IOS_EXPR}&&q.get("prefetch")!=="1"))return;const n=16,s=matchMedia("(pointer: coarse)").matches?2:16;`,
+  },
+  {
+    name: "ios-lowmem-and-chunk-cap",
+    pattern:
+      'Ft=q.get("lowmem")==="1"||q.get("lowmem")!=="0"&&(matchMedia("(pointer: coarse)").matches||(navigator.deviceMemory||8)<=4),Le=q.get("mem32")==="1"||q.get("mem32")!=="0"&&(/Android/.test(navigator.userAgent)&&(performance.memory?.jsHeapSizeLimit??1/0)<=1100*1048576||/Windows NT/.test(navigator.userAgent)&&!/Win64/.test(navigator.userAgent)),Ta=(Le?24:Ft?48:192)*1024*1024',
+    replacement: `Ft=q.get("lowmem")==="1"||q.get("lowmem")!=="0"&&(${IS_TOUCH_OR_IOS_EXPR}||(navigator.deviceMemory||8)<=4),Le=q.get("mem32")==="1"||q.get("mem32")!=="0"&&(/Android/.test(navigator.userAgent)&&(performance.memory?.jsHeapSizeLimit??1/0)<=1100*1048576||/Windows NT/.test(navigator.userAgent)&&!/Win64/.test(navigator.userAgent)),Ta=(${IS_IOS_EXPR}?20:Le?24:Ft?48:192)*1024*1024`,
+  },
+  {
+    name: "ios-wasm-memory-cap",
+    pattern: 'const s=Le?128:256,o=Number(q.get("memmax"))||(Le?192:Ft?512:1024);',
+    replacement: `const _ios=${IS_IOS_EXPR},s=Le||_ios?128:256,o=Number(q.get("memmax"))||(Le?192:_ios?384:Ft?512:1024);`,
+  },
+  {
+    name: "ios-sequential-bundle-mount",
+    pattern: "await Promise.all(Array.from({length:Le?1:ce.bundles.length},A))",
+    replacement: `await Promise.all(Array.from({length:Le||${IS_IOS_EXPR}?1:ce.bundles.length},A))`,
+  },
+  {
+    name: "mobile-disable-neighbour-storm",
+    pattern:
+      "const F=Promise.all($.map(I=>c(I,!0))),w=16,m=$[0]-$[0]%w;for(let I=m;I<m+w&&I*de<o;I++)f.has(I)||c(I,!1).catch(()=>{});",
+    replacement: `const F=Promise.all($.map(I=>c(I,!0))),w=Ft||Le||${IS_IOS_EXPR}?1:16,m=$[0]-$[0]%w;if(w>1)for(let I=m;I<m+w&&I*de<o;I++)f.has(I)||c(I,!1).catch(()=>{});`,
+  },
+  {
+    name: "fix-bg-worker-gzip-cache-corruption",
+    pattern:
+      'const b=k(A?c.body.pipeThrough(new DecompressionStream("gzip")):c.body);return await p.put(f,new Response(b.stream)),b.length()}catch(b){if(!A)throw b;const S=await fetch(v,{priority:"low"});if(!S.ok)throw h(S.status);const T=new Uint8Array(await S.arrayBuffer());return await p.put(f,new Response(T)),T.length}',
+    replacement:
+      'const b=k(A?c.body.pipeThrough(new DecompressionStream("gzip")):c.body);return await p.put(f,new Response(b.stream)),b.length()}catch(b){if(!A)throw b;const S=await fetch(v,{priority:"low"});if(!S.ok)throw h(S.status);const _r=new Uint8Array(await S.arrayBuffer()),T=_r[0]===31&&_r[1]===139?new Uint8Array(await new Response(new Blob([_r]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()):_r;return await p.put(f,new Response(T)),T.length}',
+  },
+  {
+    name: "fix-webgl-probe-context-leak-1",
+    pattern:
+      'const M=document.createElement("canvas").getContext("webgl2");return M?Math.min(M.getParameter(M.MAX_RENDERBUFFER_SIZE),M.getParameter(M.MAX_VIEWPORT_DIMS)[0]):4096',
+    replacement:
+      'const M=document.createElement("canvas").getContext("webgl2");if(!M)return 4096;const _mx=Math.min(M.getParameter(M.MAX_RENDERBUFFER_SIZE),M.getParameter(M.MAX_VIEWPORT_DIMS)[0]);M.getExtension("WEBGL_lose_context")?.loseContext();return _mx',
+  },
+  {
+    name: "fix-webgl-probe-context-leak-2",
+    pattern:
+      'l=/swiftshader|llvmpipe|softpipe|software|basic render/i.test(n)||!!t&&!document.createElement("canvas").getContext("webgl2",{failIfMajorPerformanceCaveat:!0})&&!document.createElement("canvas").getContext("webgl",{failIfMajorPerformanceCaveat:!0}),t?.getExtension("WEBGL_lose_context")?.loseContext()',
+    replacement:
+      'l=/swiftshader|llvmpipe|softpipe|software|basic render/i.test(n)||!!t&&(()=>{const _c=document.createElement("canvas"),_g=_c.getContext("webgl2",{failIfMajorPerformanceCaveat:!0})||_c.getContext("webgl",{failIfMajorPerformanceCaveat:!0});_g?.getExtension("WEBGL_lose_context")?.loseContext();return!_g})(),t?.getExtension("WEBGL_lose_context")?.loseContext()',
+  },
+  {
+    name: "webglcontextlost-stop-engine",
+    pattern:
+      'N.addEventListener("webglcontextlost",()=>{if(y||globalThis.notsaPageClosing)return;y=!0,globalThis.notsaGlLost=!0;',
+    replacement:
+      'N.addEventListener("webglcontextlost",()=>{if(y||globalThis.notsaPageClosing)return;y=!0,globalThis.notsaGlLost=!0,globalThis.notsaEngineDied?.();',
+  },
+  {
+    name: "ios-mobilequality-flag",
+    pattern:
+      '(n.get("mobilequality")==="1"||n.get("mobilequality")!=="0"&&matchMedia("(pointer: coarse)").matches)&&e.push("--mobilequality")',
+    replacement: `(n.get("mobilequality")==="1"||n.get("mobilequality")!=="0"&&${IS_TOUCH_OR_IOS_EXPR})&&e.push("--mobilequality")`,
+  },
+  {
+    name: "ios-skip-custom-img",
+    pattern:
+      'ce.streams.map(n=>e==="etc2"&&n.etc2?{...n,...n.etc2}:n).map(n=>({path:n.path,size:n.size,hash:n.hash,pack:n.stream,audio:n.audio,group:n.group}))',
+    replacement: `ce.streams.map(n=>e==="etc2"&&n.etc2?{...n,...n.etc2}:n).map(n=>({path:n.path,size:(${IS_TOUCH_OR_IOS_EXPR}&&q.get("customimg")!=="1"&&String(n.path||"").toLowerCase()==="samp/custom.img")?0:n.size,hash:n.hash,pack:n.stream,audio:n.audio,group:n.group}))`,
+  },
+  {
+    name: "ios-forward-custom-img-optin",
+    pattern: 'const Sn=ue==="/game"?"/SAAssets":ue+"/notsa-pack.json"',
+    replacement: 'const Sn=(ue==="/game"?"/SAAssets":ue+"/notsa-pack.json")+(q.get("customimg")==="1"?"?customimg=1":"")',
   },
   {
     name: "safe-area-memoize",
@@ -332,7 +409,8 @@ export const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[] = [
   },
   {
     name: "drop-log-beacon",
-    pattern: 'const At=()=>{if(Eo=performance.now(),!$t.length)return;const e=$t.join(`\n`)+`\n`;$t=[],Ie||navigator.sendBeacon("/log?session="+na,e)};setInterval(At,1e3),window.addEventListener("pagehide",At);',
+    pattern:
+      /const At=\(\)=>\{if\(Eo=performance\.now\(\),!\$t\.length\)return;const e=\$t\.join\(`\r?\n`\)\+`\r?\n`;\$t=\[\],Ie\|\|navigator\.sendBeacon\("\/log\?session="\+na,e\)\};setInterval\(At,1e3\),window\.addEventListener\("pagehide",At\);/,
     replacement: "const At=()=>{};",
   },
   {
@@ -384,7 +462,7 @@ export const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[] = [
   {
     name: "mobile-low-power-gpu",
     pattern: 'powerPreference:"high-performance"',
-    replacement: 'powerPreference:matchMedia("(pointer: coarse)").matches?"low-power":"high-performance"',
+    replacement: `powerPreference:${IS_TOUCH_OR_IOS_EXPR}?"low-power":"high-performance"`,
   },
   {
     name: "memoize-weapon-rect",
@@ -401,7 +479,7 @@ export const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[] = [
   {
     name: "mobile-backbuffer-cap",
     pattern: 'k=!f&&matchMedia("(pointer: coarse)").matches?15e5:1/0',
-    replacement: 'k=!f&&matchMedia("(pointer: coarse)").matches?6e5:1/0',
+    replacement: `k=f?1/0:${IS_IOS_EXPR}?5e5:matchMedia("(pointer: coarse)").matches?6e5:1/0`,
   },
   {
     name: "autoscale-after-cap",
@@ -412,7 +490,7 @@ export const BASE_LAUNCHER_HTML_RULES: readonly TextPatchRule[] = [
     name: "autoscale-live-fps-threshold",
     pattern: "fe<F&&z.step<$.length-1?(z.step<z.ceiling&&(z.ceiling=z.step+1),W={from:z.step,fps:fe},be(z.step+1,`${fe.toFixed(0)} fps`)):fe>w&&z.step>z.ceiling?++H>=3&&be(z.step-1,`${fe.toFixed(0)} fps held`):H=0",
     replacement:
-      'if(globalThis.__gtavlcEco){H=0}else{const _tf=(()=>{const _f=q.get("fpslimit")||(()=>{try{return localStorage.getItem("notsa.fps")}catch{return null}})()||(matchMedia("(pointer: coarse)").matches?"30":"60");const _n=Number(_f);return _n>0&&_n<60?_n:60})(),_F=Math.round(_tf*.75),_w=Math.max(_F+2,_tf-2);fe<_F&&z.step<$.length-1?(z.step<z.ceiling&&(z.ceiling=z.step+1),W={from:z.step,fps:fe},be(z.step+1,`${fe.toFixed(0)} fps`)):fe>_w&&z.step>z.ceiling?++H>=3&&be(z.step-1,`${fe.toFixed(0)} fps held`):H=0}',
+      `if(globalThis.__gtavlcEco){H=0}else{const _tf=(()=>{const _f=q.get("fpslimit")||(()=>{try{return localStorage.getItem("notsa.fps")}catch{return null}})()||(${IS_TOUCH_OR_IOS_EXPR}?"30":"60");const _n=Number(_f);return _n>0&&_n<60?_n:60})(),_F=Math.round(_tf*.75),_w=Math.max(_F+2,_tf-2);fe<_F&&z.step<$.length-1?(z.step<z.ceiling&&(z.ceiling=z.step+1),W={from:z.step,fps:fe},be(z.step+1,\`\${fe.toFixed(0)} fps\`)):fe>_w&&z.step>z.ceiling?++H>=3&&be(z.step-1,\`\${fe.toFixed(0)} fps held\`):H=0}`,
   },
   {
     name: "drop-missing-boot-assets",
@@ -475,7 +553,7 @@ export const BASE_SAMP_BRIDGE_RULES: readonly TextPatchRule[] = [
   {
     name: "mobile-30fps-settings-default",
     pattern: 'function he(){let n="auto";try{n=(localStorage.getItem(ie)??"auto").toLowerCase()}catch{}',
-    replacement: 'function he(){let n="auto";try{n=(localStorage.getItem(ie)??(matchMedia("(pointer: coarse)").matches?"30":"60")).toLowerCase()}catch{}',
+    replacement: `function he(){let n="auto";try{n=(localStorage.getItem(ie)??(${IS_TOUCH_OR_IOS_SAFE_EXPR}?"30":"60")).toLowerCase()}catch{}`,
   },
 ];
 
@@ -510,11 +588,38 @@ export const CVS_ENGINE_JS_RULES: readonly TextPatchRule[] = [
     name: "expose-wasm-cvs-bridge",
     pattern: "wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),wasmExports",
     replacement:
-      'wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),globalThis.__gtavlcWasm={rawExports:o.exports,exports:wasmExports,getU8:()=>HEAPU8,getU16:()=>HEAPU16,getU32:()=>HEAPU32,getF32:()=>HEAPF32,isIdle:()=>typeof Asyncify==="undefined"||!Asyncify.state},wasmExports',
+      'wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),globalThis.__gtavlcWasm=(()=>{const _isReading=()=>Boolean(globalThis.notsaWait&&typeof globalThis.notsaWait.what==="string"&&globalThis.notsaWait.what.startsWith("read "));const _isFrameIdle=()=>!globalThis.notsaEngineDead&&!_isReading()&&(typeof Asyncify==="undefined"||(!Asyncify.state&&(!Asyncify.currData||/^(?:frame |animation frame)/.test(globalThis.notsaWait?.what||""))));return{rawExports:o.exports,exports:wasmExports,getU8:()=>HEAPU8,getU16:()=>HEAPU16,getU32:()=>HEAPU32,getF32:()=>HEAPF32,isIdle:_isFrameIdle,isFrameIdle:_isFrameIdle,isReading:_isReading}})(),wasmExports',
   },
 ];
 
 export const BASE_ENGINE_JS_RULES: readonly TextPatchRule[] = [
+  {
+    name: "ios-touch-screen-main",
+    pattern: 'function IsTouchScreenMain(){try{return matchMedia("(pointer: coarse)").matches?1:0}catch{return 0}}',
+    replacement: `function IsTouchScreenMain(){try{return ${IS_TOUCH_OR_IOS_SAFE_EXPR}?1:0}catch{return 0}}`,
+  },
+  {
+    name: "mobile-openal-equalpower-panner",
+    pattern: 't&&t.panner&&(t.panner.panningModel="HRTF")',
+    replacement: 't&&t.panner&&(t.panner.panningModel=(typeof IsTouchScreenMain==="function"&&IsTouchScreenMain())?"equalpower":"HRTF")',
+  },
+  {
+    name: "mobile-openal-equalpower-global",
+    pattern: 'r.panningModel=e.context.hrtf?"HRTF":"equalpower"',
+    replacement: 'r.panningModel=e.context.hrtf&&!(typeof IsTouchScreenMain==="function"&&IsTouchScreenMain())?"HRTF":"equalpower"',
+  },
+  {
+    name: "samp-font-scratch-canvas-init",
+    pattern: 'const y=new OffscreenCanvas(16,16).getContext("2d");',
+    replacement:
+      'const y=(()=>{if(typeof document<"u"){const _c=globalThis.__sampFontMeasureCanvas||(globalThis.__sampFontMeasureCanvas=document.createElement("canvas"));_c.width=16;_c.height=16;return _c.getContext("2d")}return new OffscreenCanvas(16,16).getContext("2d")})();',
+  },
+  {
+    name: "samp-font-scratch-canvas-glyphs",
+    pattern: /([a-zA-Z_$][\w$]*)=new OffscreenCanvas\(Math\.max\(1,([a-zA-Z_$][\w$]*)\),Math\.max\(1,([a-zA-Z_$][\w$]*)\.cell\)\)/,
+    replacement:
+      '$1=(()=>{const _w=Math.max(1,$2),_h=Math.max(1,$3.cell);if(typeof document<"u"){const _c=globalThis.__sampFontGlyphCanvas||(globalThis.__sampFontGlyphCanvas=document.createElement("canvas"));_c.width=_w;_c.height=_h;return _c}return new OffscreenCanvas(_w,_h)})()',
+  },
   {
     name: "safari-3d-text-combining-marks",
     pattern: "h[y]={ch:S.ch,left:A,w:Math.max(1,A+Math.ceil(S.right*m*v)+1),adv:Math.round(S.adv*m*v)}",
@@ -564,7 +669,7 @@ export const BASE_ENGINE_JS_RULES: readonly TextPatchRule[] = [
   {
     name: "openal-mobile-queue-interval",
     pattern: "AL={QUEUE_INTERVAL:25,QUEUE_LOOKAHEAD:.1,",
-    replacement: 'AL={QUEUE_INTERVAL:typeof matchMedia=="function"&&matchMedia("(pointer: coarse)").matches?50:25,QUEUE_LOOKAHEAD:typeof matchMedia=="function"&&matchMedia("(pointer: coarse)").matches?.16:.1,',
+    replacement: `AL={QUEUE_INTERVAL:${IS_TOUCH_OR_IOS_SAFE_EXPR}?50:25,QUEUE_LOOKAHEAD:${IS_TOUCH_OR_IOS_SAFE_EXPR}?.16:.1,`,
   },
   {
     name: "openal-schedule-context-guard",
@@ -726,6 +831,21 @@ export function silenceRadioManifest(json: string): string {
   return JSON.stringify(manifest);
 }
 
+// Oversized SAMP/custom.img mod packs (e.g. 15-24 MB starter-bike DFFs and 2000px NPOT TXDs)
+// exhaust mobile/iOS CStreaming & WebGL memory budgets; zeroing its size falls back cleanly to vanilla models.
+export function stripCustomImgManifest(json: string): string {
+  const manifest: unknown = JSON.parse(json, (_key, value: unknown) =>
+    typeof value === "object" &&
+    value !== null &&
+    "path" in value &&
+    typeof value.path === "string" &&
+    value.path.toLowerCase() === "samp/custom.img"
+      ? { ...value, size: 0 }
+      : value,
+  );
+  return JSON.stringify(manifest);
+}
+
 function buildQuickMenuReplacement(items: readonly QuickMenuItem[]): string {
   const entries = items.map(
     (item) => `{id:${JSON.stringify(item.id)},label:${JSON.stringify(item.label)},icon:K.${item.icon},onPress:${item.onPressExpr}}`,
@@ -856,5 +976,6 @@ export function createClientPatcher(profile: WebClientProfile): ClientPatcher {
     },
 
     silenceRadioManifest,
+    stripCustomImgManifest,
   };
 }

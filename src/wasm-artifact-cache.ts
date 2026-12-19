@@ -25,14 +25,28 @@ export interface WasmPatchOptions {
 //   client.wasm's `br 0` at 0x13e185 so non-JSPI browsers (iOS < 27) do not reject 127.0.0.1:7777 as "not a PMS server".
 // - Asyncify EnforceServerProofDeadline bypass (`return; nop` at 0x275063): matches client.wasm's `return` at 0x1e5d6e
 //   so non-JSPI browsers are not disconnected 20 s after InitGame with "The connection could not be verified. Disconnecting.".
+// - Low-memory CStreaming budget (`96 MB -> 64 MB` on `memMaxMB <= 500`, verified by 20-byte opcode signature around
+//   `i32.const 128MB; i32.const 96MB; local.get 0; i32.const 500; i32.gt_u; select; end; i32.store`): cuts iOS/32-bit
+//   streaming pressure by 32 MB to prevent WebKit Jetsam kills while leaving desktop (1024 MB -> 256 MB) and Android 64-bit
+//   (512 MB -> 128 MB) completely untouched. Fail-safe no-op if bytes differ on a new engine build.
 export const ENGINE_PATCHES = new Map<string, readonly WasmBytePatch[]>([
   ["client.wasm", [
     { offset: 0x13481d, bytes: "230041106b22062400410d41", replace: [0x0f, 0x01] },
+    {
+      offset: 0x650750,
+      bytes: "41808080c0004180808030200041f4034b1b0b36",
+      replace: [0x41, 0x80, 0x80, 0x80, 0xc0, 0x00, 0x41, 0x80, 0x80, 0x80, 0x20],
+    },
   ]],
   ["client_asyncify.wasm", [
     { offset: 0x18cec4, bytes: "231041024604402311231128", replace: [0x0f, 0x01] },
     { offset: 0x1990a4, bytes: "231045044020010440201420", replace: [0x0c, 0x00, 0x01] },
     { offset: 0x275063, bytes: "231041024604402311231128", replace: [0x0f, 0x01] },
+    {
+      offset: 0x82c2e1,
+      bytes: "41808080c0004180808030200041f4034b1b0b36",
+      replace: [0x41, 0x80, 0x80, 0x80, 0xc0, 0x00, 0x41, 0x80, 0x80, 0x80, 0x20],
+    },
   ]],
 ]);
 
@@ -144,7 +158,13 @@ export interface PatchedTextAsset {
 }
 
 export type PrewarmTask =
-  | { readonly kind: "text"; readonly rel: string; readonly patch: (raw: string) => string; readonly quality: number }
+  | {
+      readonly kind: "text";
+      readonly rel: string;
+      readonly patch: (raw: string) => string;
+      readonly quality: number;
+      readonly variant?: string;
+    }
   | {
       readonly kind: "wasm";
       readonly rel: string;
@@ -153,7 +173,7 @@ export type PrewarmTask =
     };
 
 export interface WasmArtifactCache {
-  getPatchedText(file: string, patch: (raw: string) => string, quality: number): Promise<PatchedTextAsset>;
+  getPatchedText(file: string, patch: (raw: string) => string, quality: number, variant?: string): Promise<PatchedTextAsset>;
   getPatchedWasm(file: string, patches: readonly WasmBytePatch[], options?: WasmPatchOptions): Promise<PatchedWasmAsset>;
   prewarm(root: string, tasks: readonly PrewarmTask[]): Promise<void>;
 }
@@ -185,10 +205,12 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
     file: string,
     patch: (raw: string) => string,
     quality: number,
+    variant = "",
   ): Promise<PatchedTextCacheEntry> {
     const { mtimeMs, size } = await stat(file);
     const version = `${mtimeMs}-${size}`;
-    const cached = textCache.get(file);
+    const cacheKey = variant ? `${file}\0${variant}` : file;
+    const cached = textCache.get(cacheKey);
     if (cached?.version === version) return cached;
     const body = readFile(file, "utf8").then((raw) => Buffer.from(patch(raw), "utf8"));
     let entry!: PatchedTextCacheEntry;
@@ -200,14 +222,14 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
       )
       .then(
         (br) => {
-          if (textCache.get(file) === entry) entry.br = new Uint8Array(br);
+          if (textCache.get(cacheKey) === entry) entry.br = new Uint8Array(br);
         },
         () => {
-          if (textCache.get(file) === entry) textCache.delete(file);
+          if (textCache.get(cacheKey) === entry) textCache.delete(cacheKey);
         },
       );
     entry = { version, body, brDone, br: null };
-    textCache.set(file, entry);
+    textCache.set(cacheKey, entry);
     return entry;
   }
 
@@ -264,8 +286,8 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
   }
 
   return {
-    async getPatchedText(file, patch, quality) {
-      const entry = await loadPatchedText(file, patch, quality);
+    async getPatchedText(file, patch, quality, variant) {
+      const entry = await loadPatchedText(file, patch, quality, variant);
       return {
         version: entry.version,
         get br() {
@@ -298,7 +320,7 @@ export function createWasmArtifactCache(options: { readonly engineCacheDir?: str
           const f = await realpath(path.resolve(root, task.rel));
           if (!f.startsWith(root + path.sep)) continue;
           if (task.kind === "text") {
-            const entry = await loadPatchedText(f, task.patch, task.quality);
+            const entry = await loadPatchedText(f, task.patch, task.quality, task.variant);
             await entry.brDone;
           } else {
             const entry = await loadEngine(f, task.patches, task.options);

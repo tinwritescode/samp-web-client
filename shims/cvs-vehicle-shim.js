@@ -54,6 +54,25 @@
 
   const CACHE_NAME = "gtavlc-cvs-v1";
   const MATCH_RADIUS_SQ = 100.0; // 10m match radius (same strategy as vehskin.asi)
+  const POLL_INTERVAL_MS = 1500;
+  const MAX_BACKOFF_MS = 30000;
+
+  function isMobileOrIos() {
+    try {
+      if (typeof navigator === "object" && navigator !== null) {
+        if (
+          /iPhone|iPad|iPod|Android|Mobile|CriOS|FxiOS/i.test(navigator.userAgent || "") ||
+          (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1)
+        ) {
+          return true;
+        }
+      }
+      if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }
 
   // Standard IEEE CRC32 table for verifying downloaded .dff / .txd payloads against /cvs/manifest.
   const CRC_TABLE = (() => {
@@ -147,7 +166,7 @@
     lastError: null,
     statePtr: 0,
     models: new Map(), // customId -> manifest entry
-    fileBytes: new Map(), // filename -> Uint8Array
+    fileBytes: new Map(), // filename -> Uint8Array (transient; freed right after WASM load)
     loaded: new Map(), // customId -> { ok, tried, base, cmi, txdSlot, model }
     hookedVtables: new Map(), // vtPtr -> { origPre, origRen }
     bound: new Map(), // vehPtr -> { vid, custom, base, clump, flag, cmi }
@@ -157,6 +176,8 @@
     progressSent: false,
     pollTimer: null,
     fetching: false,
+    backoffMs: POLL_INTERVAL_MS,
+    backoffUntil: 0,
   };
 
   function getWasm() {
@@ -173,21 +194,62 @@
     return w;
   }
 
+  function isWasmSafe(wasm) {
+    if (!wasm || globalThis.notsaEngineDead) return false;
+    if (typeof wasm.isReading === "function" && wasm.isReading()) return false;
+    if (typeof wasm.isFrameIdle === "function") return Boolean(wasm.isFrameIdle());
+    if (typeof wasm.isIdle === "function") return Boolean(wasm.isIdle());
+    return false;
+  }
+
   function getParams() {
     const q = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
     return {
       base: typeof globalThis.__gtavlcCvsBase === "string" ? globalThis.__gtavlcCvsBase : "/cvs",
       nick: q.get("nick") || globalThis.notsaPlayerNick || "",
       ticket: q.get("ticket") || "",
+      cvsParam: q.get("cvs"),
     };
   }
 
+  function isDisabledByPlatform() {
+    const { cvsParam } = getParams();
+    if (cvsParam === "0") return true;
+    if (isMobileOrIos() && cvsParam !== "1") return true;
+    return false;
+  }
+
   function buildUrl(endpoint, extraParams) {
-    const { base, ticket } = getParams();
+    const { base, ticket, cvsParam } = getParams();
     const qs = new URLSearchParams(extraParams || {});
     if (ticket) qs.set("ticket", ticket);
+    if (cvsParam === "1") qs.set("cvs", "1");
     const s = qs.toString();
     return s ? `${base}${endpoint}?${s}` : `${base}${endpoint}`;
+  }
+
+  // Stable CacheStorage key without ephemeral session ticket query params.
+  function buildCacheKey(name) {
+    const { base } = getParams();
+    return `${base}/files/${encodeURIComponent(name)}`;
+  }
+
+  function noteRateLimit(res) {
+    let waitMs = Math.min(MAX_BACKOFF_MS, state.backoffMs * 2);
+    try {
+      const ra = res?.headers?.get?.("retry-after");
+      if (ra) {
+        const secs = Number(ra);
+        if (Number.isFinite(secs) && secs > 0) waitMs = Math.min(MAX_BACKOFF_MS, Math.max(POLL_INTERVAL_MS, secs * 1000));
+      }
+    } catch {}
+    state.backoffMs = waitMs;
+    state.backoffUntil = Date.now() + waitMs;
+  }
+
+  function resetBackoff() {
+    state.backoffMs = POLL_INTERVAL_MS;
+    state.backoffUntil = 0;
   }
 
   function allocCString(wasm, str) {
@@ -210,6 +272,7 @@
 
   function ensureStateBuffer(wasm) {
     if (state.statePtr) return state.statePtr;
+    if (!isWasmSafe(wasm)) return 0;
     const ptr = wasm.rawExports.cvs_malloc(ABI.STATE_SIZE) >>> 0;
     if (!ptr) return 0;
     wasm.getU8().fill(0, ptr, ptr + ABI.STATE_SIZE);
@@ -415,7 +478,7 @@
     const dffBytes = state.fileBytes.get(model.dff);
     if (!txdBytes || !dffBytes) return null;
 
-    if (!wasm.isIdle()) return null;
+    if (!isWasmSafe(wasm)) return null;
     const modelInfoArr = wasm.getU32()[ABI.ADDR_MODEL_INFO_PTRS_PTR >> 2] >>> 0;
     if (!modelInfoArr) return null;
     const baseMi = wasm.getU32()[(modelInfoArr + model.base * 4) >> 2] >>> 0;
@@ -425,106 +488,132 @@
     rec = { ok: false, tried: true, base: model.base, cmi: 0, txdSlot: -1, model };
     state.loaded.set(model.id, rec);
 
-    // 1. Register and load TXD from in-memory rw::StreamMemory
-    const namePtr = allocCString(wasm, `cvs${model.id}`);
-    if (!namePtr) return null;
-    let slot = wasm.rawExports.cvs_find_txd_slot(namePtr) | 0;
-    if (slot < 0) slot = wasm.rawExports.cvs_add_txd_slot(namePtr) | 0;
-    wasm.rawExports.cvs_free(namePtr);
-    if (slot < 0) {
-      state.lastError = `add_txd_slot_failed:${model.id}`;
-      return null;
-    }
+    let slot = -1;
+    let txdReffed = false;
+    let cmi = 0;
+    const rollback = () => {
+      if (cmi) {
+        wasm.rawExports.cvs_free(cmi);
+        cmi = 0;
+      }
+      if (txdReffed && slot >= 0) {
+        adjustTxdRef(wasm, slot, -1);
+        txdReffed = false;
+      }
+    };
 
-    const txdStream = createMemoryStream(wasm, txdBytes, 0);
-    if (!txdStream) return null;
-    const txdOk = wasm.rawExports.cvs_load_txd(slot, txdStream.streamPtr) | 0;
-    freeMemoryStream(wasm, txdStream);
-    if (!txdOk) {
-      state.lastError = `load_txd_failed:${model.id}`;
-      return null;
-    }
-    adjustTxdRef(wasm, slot, 1);
-
-    // 2. Clone CVehicleModelInfo (0x308 bytes) from base model
-    const cmi = wasm.rawExports.cvs_malloc(ABI.MODEL_INFO_SIZE) >>> 0;
-    if (!cmi) return null;
-    {
-      const u8 = wasm.getU8();
-      u8.copyWithin(cmi, baseMi, baseMi + ABI.MODEL_INFO_SIZE);
-      u8.fill(0, cmi + ABI.OFF_MI_ZERO_BEGIN, cmi + ABI.OFF_MI_ZERO_END);
-      u8[cmi + ABI.OFF_MI_2D_COUNT] = 0;
-      const u16 = wasm.getU16();
-      u16[(cmi + ABI.OFF_MI_REF_COUNT) >> 1] = 0;
-      u16[(cmi + ABI.OFF_MI_TXD_INDEX) >> 1] = slot & 0xffff;
-      u16[(cmi + ABI.OFF_MI_2D_INDEX) >> 1] = 0xffff;
-      for (let i = 0; i < 4; i++) u16[(cmi + ABI.OFF_MI_REMAP + i * 2) >> 1] = 0xffff;
-      const u32 = wasm.getU32();
-      u32[(cmi + ABI.OFF_MI_CLUMP) >> 2] = 0;
-      u32[(cmi + ABI.OFF_MI_PLATE) >> 2] = 0;
-      u32[(cmi + ABI.OFF_MI_VEH_STRUCT) >> 2] = 0;
-      u32[(cmi + ABI.OFF_MI_ANIM_BLOCK) >> 2] = 0;
-    }
-
-    // 3. Parse RpClump from in-memory .dff with current TXD & vehicle atomic read CB set
-    const clumpOff = findRwChunkPayloadOffset(dffBytes, ABI.RW_ID_CLUMP);
-    if (clumpOff < 0) {
-      wasm.rawExports.cvs_free(cmi);
-      state.lastError = `dff_missing_clump_chunk:${model.id}`;
-      return null;
-    }
-    const dffStream = createMemoryStream(wasm, dffBytes, clumpOff);
-    if (!dffStream) {
-      wasm.rawExports.cvs_free(cmi);
-      return null;
-    }
-
-    const curTxdAddr = getCurrentTxdSlotAddr(wasm);
-    const savedTxd = curTxdAddr ? wasm.getU32()[curTxdAddr >> 2] >>> 0 : 0;
-    const txdDict = getTxdDict(wasm, slot);
-    if (curTxdAddr && txdDict) wasm.getU32()[curTxdAddr >> 2] = txdDict;
-
-    const loadVehMiGlobal = wasm.getU32()[ABI.ADDR_LOADING_VEH_MI_PTR >> 2] >>> 0;
-    const savedAtomicCb = wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] >>> 0;
-    if (loadVehMiGlobal) wasm.getU32()[loadVehMiGlobal >> 2] = cmi;
-    wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] = ABI.TIDX_LOAD_VEHICLE_OBJECT_CB;
-
-    let clump = 0;
     try {
-      clump = wasm.rawExports.cvs_read_clump(dffStream.streamPtr) >>> 0;
+      // 1. Register and load TXD from in-memory rw::StreamMemory
+      const namePtr = allocCString(wasm, `cvs${model.id}`);
+      if (!namePtr) return null;
+      slot = wasm.rawExports.cvs_find_txd_slot(namePtr) | 0;
+      if (slot < 0) slot = wasm.rawExports.cvs_add_txd_slot(namePtr) | 0;
+      wasm.rawExports.cvs_free(namePtr);
+      if (slot < 0) {
+        state.lastError = `add_txd_slot_failed:${model.id}`;
+        return null;
+      }
+
+      const txdStream = createMemoryStream(wasm, txdBytes, 0);
+      if (!txdStream) return null;
+      const txdOk = wasm.rawExports.cvs_load_txd(slot, txdStream.streamPtr) | 0;
+      freeMemoryStream(wasm, txdStream);
+      if (!txdOk) {
+        state.lastError = `load_txd_failed:${model.id}`;
+        return null;
+      }
+      adjustTxdRef(wasm, slot, 1);
+      txdReffed = true;
+
+      // 2. Clone CVehicleModelInfo (0x308 bytes) from base model
+      cmi = wasm.rawExports.cvs_malloc(ABI.MODEL_INFO_SIZE) >>> 0;
+      if (!cmi) {
+        rollback();
+        return null;
+      }
+      {
+        const u8 = wasm.getU8();
+        u8.copyWithin(cmi, baseMi, baseMi + ABI.MODEL_INFO_SIZE);
+        u8.fill(0, cmi + ABI.OFF_MI_ZERO_BEGIN, cmi + ABI.OFF_MI_ZERO_END);
+        u8[cmi + ABI.OFF_MI_2D_COUNT] = 0;
+        const u16 = wasm.getU16();
+        u16[(cmi + ABI.OFF_MI_REF_COUNT) >> 1] = 0;
+        u16[(cmi + ABI.OFF_MI_TXD_INDEX) >> 1] = slot & 0xffff;
+        u16[(cmi + ABI.OFF_MI_2D_INDEX) >> 1] = 0xffff;
+        for (let i = 0; i < 4; i++) u16[(cmi + ABI.OFF_MI_REMAP + i * 2) >> 1] = 0xffff;
+        const u32 = wasm.getU32();
+        u32[(cmi + ABI.OFF_MI_CLUMP) >> 2] = 0;
+        u32[(cmi + ABI.OFF_MI_PLATE) >> 2] = 0;
+        u32[(cmi + ABI.OFF_MI_VEH_STRUCT) >> 2] = 0;
+        u32[(cmi + ABI.OFF_MI_ANIM_BLOCK) >> 2] = 0;
+      }
+
+      // 3. Parse RpClump from in-memory .dff with current TXD & vehicle atomic read CB set
+      const clumpOff = findRwChunkPayloadOffset(dffBytes, ABI.RW_ID_CLUMP);
+      if (clumpOff < 0) {
+        rollback();
+        state.lastError = `dff_missing_clump_chunk:${model.id}`;
+        return null;
+      }
+      const dffStream = createMemoryStream(wasm, dffBytes, clumpOff);
+      if (!dffStream) {
+        rollback();
+        return null;
+      }
+
+      const curTxdAddr = getCurrentTxdSlotAddr(wasm);
+      const savedTxd = curTxdAddr ? wasm.getU32()[curTxdAddr >> 2] >>> 0 : 0;
+      const txdDict = getTxdDict(wasm, slot);
+      if (curTxdAddr && txdDict) wasm.getU32()[curTxdAddr >> 2] = txdDict;
+
+      const loadVehMiGlobal = wasm.getU32()[ABI.ADDR_LOADING_VEH_MI_PTR >> 2] >>> 0;
+      const savedAtomicCb = wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] >>> 0;
+      if (loadVehMiGlobal) wasm.getU32()[loadVehMiGlobal >> 2] = cmi;
+      wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] = ABI.TIDX_LOAD_VEHICLE_OBJECT_CB;
+
+      let clump = 0;
+      try {
+        clump = wasm.rawExports.cvs_read_clump(dffStream.streamPtr) >>> 0;
+      } finally {
+        wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] = savedAtomicCb;
+        if (loadVehMiGlobal) wasm.getU32()[loadVehMiGlobal >> 2] = 0;
+        if (curTxdAddr) wasm.getU32()[curTxdAddr >> 2] = savedTxd;
+        freeMemoryStream(wasm, dffStream);
+      }
+
+      if (!clump) {
+        rollback();
+        state.lastError = `read_clump_failed:${model.id}`;
+        return null;
+      }
+
+      // 4. Bind clump to cloned CVehicleModelInfo via virtual SetClump (vt[17])
+      const cmiVt = wasm.getU32()[cmi >> 2] >>> 0;
+      const setClumpTidx = cmiVt ? wasm.getU32()[(cmiVt + ABI.VT_SET_CLUMP * 4) >> 2] >>> 0 : 0;
+      if (!setClumpTidx) {
+        rollback();
+        return null;
+      }
+      wasm.rawExports.cvs_vcall2(setClumpTidx, cmi, clump);
+
+      const u32After = wasm.getU32();
+      if (!u32After[(cmi + ABI.OFF_MI_CLUMP) >> 2] || !u32After[(cmi + ABI.OFF_MI_VEH_STRUCT) >> 2]) {
+        rollback();
+        state.lastError = `set_clump_incomplete:${model.id}`;
+        return null;
+      }
+
+      applyIniOffsets(wasm, model, cmi);
+      rec.cmi = cmi;
+      rec.txdSlot = slot;
+      rec.ok = true;
+      return rec;
     } finally {
-      wasm.getU32()[ABI.ADDR_ATOMIC_READ_CB_SLOT >> 2] = savedAtomicCb;
-      if (loadVehMiGlobal) wasm.getU32()[loadVehMiGlobal >> 2] = 0;
-      if (curTxdAddr) wasm.getU32()[curTxdAddr >> 2] = savedTxd;
-      freeMemoryStream(wasm, dffStream);
+      if (!rec.ok) rollback();
+      // Release transient JS-heap raw .txd/.dff buffers immediately after upload (CacheStorage keeps the disk copy).
+      state.fileBytes.delete(model.txd);
+      state.fileBytes.delete(model.dff);
     }
-
-    if (!clump) {
-      wasm.rawExports.cvs_free(cmi);
-      state.lastError = `read_clump_failed:${model.id}`;
-      return null;
-    }
-
-    // 4. Bind clump to cloned CVehicleModelInfo via virtual SetClump (vt[17])
-    const cmiVt = wasm.getU32()[cmi >> 2] >>> 0;
-    const setClumpTidx = cmiVt ? wasm.getU32()[(cmiVt + ABI.VT_SET_CLUMP * 4) >> 2] >>> 0 : 0;
-    if (!setClumpTidx) {
-      wasm.rawExports.cvs_free(cmi);
-      return null;
-    }
-    wasm.rawExports.cvs_vcall2(setClumpTidx, cmi, clump);
-
-    const u32After = wasm.getU32();
-    if (!u32After[(cmi + ABI.OFF_MI_CLUMP) >> 2] || !u32After[(cmi + ABI.OFF_MI_VEH_STRUCT) >> 2]) {
-      state.lastError = `set_clump_incomplete:${model.id}`;
-      return null;
-    }
-
-    applyIniOffsets(wasm, model, cmi);
-    rec.cmi = cmi;
-    rec.txdSlot = slot;
-    rec.ok = true;
-    return rec;
   }
 
   function rebuildVehicle(wasm, vehPtr, base, loadedModel) {
@@ -578,7 +667,7 @@
   }
 
   function processVehicles(wasm) {
-    if (!wasm.isIdle() || state.models.size === 0) return;
+    if (!isWasmSafe(wasm) || state.models.size === 0) return;
     const u32 = wasm.getU32();
     const pool = u32[ABI.ADDR_VEHICLE_POOL_PTR >> 2] >>> 0;
     if (!pool) return;
@@ -695,6 +784,7 @@
   async function fetchCachedFile(name, expectedSize, expectedCrc) {
     if (state.fileBytes.has(name)) return state.fileBytes.get(name);
     const url = buildUrl(`/files/${encodeURIComponent(name)}`);
+    const cacheKey = buildCacheKey(name);
     let cache = null;
     try {
       if (typeof caches !== "undefined") cache = await caches.open(CACHE_NAME);
@@ -702,7 +792,7 @@
 
     if (cache) {
       try {
-        const hit = await cache.match(url);
+        const hit = await cache.match(cacheKey);
         if (hit && hit.ok) {
           const bytes = new Uint8Array(await hit.arrayBuffer());
           const sizeOk = !expectedSize || bytes.length === expectedSize;
@@ -716,7 +806,12 @@
     }
 
     const res = await fetch(url, { credentials: "same-origin" });
+    if (res.status === 429 || res.status === 503) {
+      noteRateLimit(res);
+      return null;
+    }
     if (!res.ok) return null;
+    resetBackoff();
     const buf = await res.arrayBuffer();
     const bytes = new Uint8Array(buf);
     if (expectedSize && bytes.length !== expectedSize) return null;
@@ -726,7 +821,7 @@
     if (cache) {
       try {
         await cache.put(
-          url,
+          cacheKey,
           new Response(buf, { headers: { "content-type": "application/octet-stream" } }),
         );
       } catch {}
@@ -747,7 +842,7 @@
     } catch {}
   }
 
-  async function syncManifestAndFiles() {
+  async function syncManifest() {
     if (state.disabled || state.manifestLoaded) return;
     const res = await fetch(buildUrl("/manifest"), { credentials: "same-origin" });
     if (res.status === 404) {
@@ -756,55 +851,85 @@
       state.phase = "disabled";
       return;
     }
+    if (res.status === 429 || res.status === 503) {
+      noteRateLimit(res);
+      return;
+    }
     if (!res.ok) return;
+    resetBackoff();
     const text = await res.text();
     state.models = parseManifest(text);
     state.manifestLoaded = true;
-    state.phase = "downloading";
-
-    const needed = [];
-    const seen = new Set();
-    for (const m of state.models.values()) {
-      if (!seen.has(m.txd)) {
-        seen.add(m.txd);
-        needed.push([m.txd, m.txdSize, m.txdCrc]);
-      }
-      if (!seen.has(m.dff)) {
-        seen.add(m.dff);
-        needed.push([m.dff, m.dffSize, m.dffCrc]);
-      }
-    }
-
-    for (const [name, size, crc] of needed) {
-      await fetchCachedFile(name, size, crc);
+    if (state.models.size === 0) {
+      state.disabled = true;
+      state.phase = "empty";
+      return;
     }
     state.phase = "ready";
     const { nick } = getParams();
-    await notifyProgress(nick, needed.length);
+    await notifyProgress(nick, state.models.size * 2);
   }
 
-  async function tick() {
+  async function ensureActiveModelsDownloaded() {
+    const needed = new Map();
+    for (const v of state.vehicles) {
+      const model = state.models.get(v.custom);
+      if (!model) continue;
+      const rec = state.loaded.get(model.id);
+      if (rec && rec.tried) continue;
+      if (!needed.has(model.id)) needed.set(model.id, model);
+    }
+    if (needed.size === 0) return;
+    state.phase = "downloading";
+    for (const model of needed.values()) {
+      if (state.backoffUntil > Date.now()) break;
+      if (!state.fileBytes.has(model.txd)) {
+        await fetchCachedFile(model.txd, model.txdSize, model.txdCrc);
+      }
+      if (state.backoffUntil > Date.now()) break;
+      if (!state.fileBytes.has(model.dff)) {
+        await fetchCachedFile(model.dff, model.dffSize, model.dffCrc);
+      }
+    }
+    state.phase = "ready";
+  }
+
+  async function tick(force = false) {
     if (state.disabled || state.fetching) return;
+    if (isDisabledByPlatform()) {
+      state.disabled = true;
+      state.phase = "disabled_mobile";
+      return;
+    }
+    if (!force && state.backoffUntil > Date.now()) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (globalThis.__gtavlcEco) return;
     const wasm = getWasm();
-    if (!wasm) return;
+    if (!wasm || !isWasmSafe(wasm)) return;
 
     state.fetching = true;
     try {
-      ensureStateBuffer(wasm);
       if (!state.manifestLoaded) {
-        await syncManifestAndFiles();
-        if (state.disabled) return;
+        await syncManifest();
+        if (state.disabled || !state.manifestLoaded) return;
       }
       if (state.models.size > 0) {
         const { nick } = getParams();
         const res = await fetch(buildUrl("/vehicles", nick ? { n: nick } : undefined), {
           credentials: "same-origin",
         });
+        if (res.status === 429 || res.status === 503) {
+          noteRateLimit(res);
+          return;
+        }
         if (res.ok) {
+          resetBackoff();
           state.vehicles = parseVehicles(await res.text());
-          processVehicles(wasm);
+          await ensureActiveModelsDownloaded();
+          if (isWasmSafe(wasm)) {
+            ensureStateBuffer(wasm);
+            processVehicles(wasm);
+          }
         }
       }
     } catch (err) {
@@ -815,10 +940,15 @@
   }
 
   function start() {
+    if (isDisabledByPlatform()) {
+      state.disabled = true;
+      state.phase = "disabled_mobile";
+      return;
+    }
     if (state.pollTimer) return;
     state.pollTimer = setInterval(() => {
-      void tick();
-    }, 350);
+      void tick(false);
+    }, POLL_INTERVAL_MS);
   }
 
   const api = {
@@ -834,11 +964,12 @@
       loadedModelCount: Array.from(state.loaded.values()).filter((x) => x.ok).length,
       hookedVtableCount: state.hookedVtables.size,
       boundCount: state.bound.size,
+      backoffMs: state.backoffMs,
       lastError: state.lastError,
     }),
     getModels: () => Array.from(state.models.values()),
     getBoundCount: () => state.bound.size,
-    syncNow: () => tick(),
+    syncNow: () => tick(true),
     loadModel: (customId) => {
       const wasm = getWasm();
       const model = state.models.get(customId);

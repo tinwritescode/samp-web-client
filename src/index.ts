@@ -14,6 +14,7 @@ export {
   inlineSharedShimTag,
   loadSharedShim,
   silenceRadioManifest,
+  stripCustomImgManifest,
   verifyPatchRules,
   type ClientPatcher,
   type PatchApplyResult,

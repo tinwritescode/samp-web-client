@@ -29,6 +29,7 @@ export type PrewarmTask = {
     readonly rel: string;
     readonly patch: (raw: string) => string;
     readonly quality: number;
+    readonly variant?: string;
 } | {
     readonly kind: "wasm";
     readonly rel: string;
@@ -36,7 +37,7 @@ export type PrewarmTask = {
     readonly options?: WasmPatchOptions;
 };
 export interface WasmArtifactCache {
-    getPatchedText(file: string, patch: (raw: string) => string, quality: number): Promise<PatchedTextAsset>;
+    getPatchedText(file: string, patch: (raw: string) => string, quality: number, variant?: string): Promise<PatchedTextAsset>;
     getPatchedWasm(file: string, patches: readonly WasmBytePatch[], options?: WasmPatchOptions): Promise<PatchedWasmAsset>;
     prewarm(root: string, tasks: readonly PrewarmTask[]): Promise<void>;
 }

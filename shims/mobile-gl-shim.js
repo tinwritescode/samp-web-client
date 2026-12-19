@@ -1,14 +1,17 @@
 // Touch/iOS WebGL2 context shim: disable MSAA, backbuffer alpha blending, and framebuffer preservation before
 // Emscripten acquires the context so Apple Metal TBDR avoids 2-4x tile memory and compositor blending overhead.
+// Includes iOS/iPadOS detection so iPads in Desktop Mode / with trackpads still get safe Metal backbuffer attributes.
 (() => {
   "use strict";
   if (globalThis.__gtavlcGlShim) return;
   globalThis.__gtavlcGlShim = 1;
-  if (
-    typeof matchMedia !== "function" ||
-    !matchMedia("(pointer: coarse)").matches ||
-    typeof HTMLCanvasElement !== "function"
-  ) {
+  const isIos =
+    typeof navigator === "object" &&
+    navigator !== null &&
+    (/iPhone|iPad|iPod/.test(navigator.userAgent || "") ||
+      (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1));
+  const isCoarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  if ((!isCoarse && !isIos) || typeof HTMLCanvasElement !== "function") {
     return;
   }
   const origGetContext = HTMLCanvasElement.prototype.getContext;

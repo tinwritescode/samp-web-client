@@ -71,6 +71,7 @@ export interface ClientPatcher {
     patchSampBridgeJs(js: string): string;
     patchEngineJs(js: string): string;
     silenceRadioManifest(json: string): string;
+    stripCustomImgManifest(json: string): string;
 }
 /** Applies declarative text patch rules sequentially and records per-rule match counts for upstream upgrade diagnostics. */
 export declare function applyPatchRules(source: string, rules: readonly TextPatchRule[]): PatchApplyResult;
@@ -97,5 +98,6 @@ export declare const CEF_PRECONNECT_RULES: readonly TextPatchRule[];
 export declare const CVS_ENGINE_JS_RULES: readonly TextPatchRule[];
 export declare const BASE_ENGINE_JS_RULES: readonly TextPatchRule[];
 export declare function silenceRadioManifest(json: string): string;
+export declare function stripCustomImgManifest(json: string): string;
 /** Creates a reusable browser-client patcher bound to a game-mode profile (DayS, GTAVLC, etc.). */
 export declare function createClientPatcher(profile: WebClientProfile): ClientPatcher;

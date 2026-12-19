@@ -18,6 +18,7 @@ const ClientCrashKindSchema = z.enum([
     "wasm_runtime_error",
     "engine_abort",
     "webgl_context_lost",
+    "unclean_exit_jetsam",
     "window_error",
     "unhandled_rejection",
 ]);
@@ -59,6 +60,46 @@ const IMMUTABLE_PACK_RE = /^(?:fonts\.json|(?:s|a|b|fonts)\/[A-Za-z0-9._/-]+)$/;
 const SAFE_ARTWORK_MODEL_RE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*\.(?:dff|txd))$/i;
 const SAFE_CVS_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:dff|txd|ifp)$/i;
 const SAFE_CVS_NICK_RE = /^[A-Za-z0-9_\[\]\(\)\$@\.=-]{1,32}$/;
+const MOBILE_OR_IOS_UA_RE = /iPhone|iPad|iPod|Android|Mobile|CriOS|FxiOS/i;
+function isMobileOrIosRequest(c) {
+    const tier = (c.req.query("tier") ?? "").toLowerCase();
+    if (tier === "ios" || tier === "mobile")
+        return true;
+    if (tier === "desktop")
+        return false;
+    return MOBILE_OR_IOS_UA_RE.test(c.req.header("user-agent") ?? "");
+}
+/** Parses a single RFC 9110 `Range: bytes=...` header. Multi-range or malformed headers return `null` (serve full 200). */
+function parseSingleByteRange(header, fileSize) {
+    if (!header)
+        return null;
+    const trimmed = header.trim();
+    if (!/^bytes=/i.test(trimmed) || trimmed.includes(","))
+        return null;
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+    if (!match)
+        return null;
+    const [, startStr, endStr] = match;
+    if (!startStr && !endStr)
+        return null;
+    if (fileSize <= 0)
+        return { kind: "unsatisfiable" };
+    if (!startStr) {
+        const suffix = Number(endStr);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0)
+            return { kind: "unsatisfiable" };
+        return { kind: "range", start: Math.max(0, fileSize - suffix), end: fileSize - 1 };
+    }
+    const start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= fileSize)
+        return { kind: "unsatisfiable" };
+    if (!endStr)
+        return { kind: "range", start, end: fileSize - 1 };
+    const rawEnd = Number(endStr);
+    if (!Number.isSafeInteger(rawEnd) || rawEnd < start)
+        return { kind: "unsatisfiable" };
+    return { kind: "range", start, end: Math.min(fileSize - 1, rawEnd) };
+}
 /** Returns a safe relative path when `name` is an unpatched immutable pack eligible for CDN/R2 redirect, else null. */
 function cdnPackPath(name) {
     if (!IMMUTABLE_PACK_RE.test(name) || name.includes("\\") || name.includes("\0"))
@@ -75,12 +116,21 @@ function cdnServesRequestHost(siteOrigins, requestHost) {
     const host = normalizeHostHeader(requestHost);
     return host !== null && siteOrigins.some((origin) => hostFromOrigin(origin) === host);
 }
-function buildPrewarmTasks(patcher, relayOrigin, enableCvsVehicleHook) {
+function buildPrewarmTasks(patcher, relayOrigin, enableCvsVehicleHook, stripCustomImgOnMobile) {
     const wasmOpts = enableCvsVehicleHook ? { enableCvsVehicleHook: true } : undefined;
     const tasks = [
         { kind: "text", rel: "local.html", patch: (raw) => patcher.patchLauncherHtml(raw, { relayOrigin }), quality: 5 },
         { kind: "text", rel: "sampbridge.js", patch: (raw) => patcher.patchSampBridgeJs(raw), quality: 5 },
-        { kind: "text", rel: "manifest.json", patch: (raw) => patcher.silenceRadioManifest(raw), quality: 5 },
+        { kind: "text", rel: "manifest.json", patch: (raw) => patcher.silenceRadioManifest(raw), quality: 5, variant: "desktop" },
+        ...(stripCustomImgOnMobile
+            ? [{
+                    kind: "text",
+                    rel: "manifest.json",
+                    patch: (raw) => patcher.stripCustomImgManifest(patcher.silenceRadioManifest(raw)),
+                    quality: 5,
+                    variant: "mobile",
+                }]
+            : []),
         { kind: "text", rel: "client_asyncify.js", patch: (raw) => patcher.patchEngineJs(raw), quality: 6 },
     ];
     const asyncifyPatches = ENGINE_PATCHES.get("client_asyncify.wasm");
@@ -109,6 +159,7 @@ export function createGameClientRoutes(options) {
     const artworkCdnOrigin = parseOrigin(options.artworkCdnOrigin);
     const cvsCdnOrigin = parseOrigin(options.cvsCdnOrigin);
     const enableCvs = Boolean(options.enableCustomVehicles ?? patcher.profile.enableCustomVehicles);
+    const stripCustomImgOnMobile = options.stripCustomImgOnMobile !== false;
     const parsedSiteOrigin = parseOrigin(options.siteOrigin);
     const siteOrigins = parsedSiteOrigin ? [parsedSiteOrigin, ...(options.siteAltOrigins ?? [])] : [];
     const defaultArtworkCorsOrigin = parsedSiteOrigin ?? (process.env.NODE_ENV === "production" ? null : "*");
@@ -150,7 +201,8 @@ export function createGameClientRoutes(options) {
         return headers;
     };
     const artworkAllowed = createRateLimiter({ max: 120, windowMs: 60_000 });
-    const cvsAllowed = createRateLimiter({ max: 240, windowMs: 60_000 });
+    const cvsAllowed = createRateLimiter({ max: 480, windowMs: 60_000 });
+    const cvsFilesAllowed = createRateLimiter({ max: 360, windowMs: 60_000 });
     const crashReportAllowed = createRateLimiter({ max: 12, windowMs: 60_000 });
     const getClientIp = options.extractClientIp ?? extractHonoClientIp;
     const toIpKey = options.clientIpKey ?? rateLimitIpKey;
@@ -167,7 +219,7 @@ export function createGameClientRoutes(options) {
         void resolvedRoot.then((root) => {
             if (!root)
                 return;
-            return artifactCache.prewarm(root, buildPrewarmTasks(patcher, options.relayOrigin, enableCvs));
+            return artifactCache.prewarm(root, buildPrewarmTasks(patcher, options.relayOrigin, enableCvs, stripCustomImgOnMobile));
         });
     }
     const app = new Hono()
@@ -349,9 +401,9 @@ export function createGameClientRoutes(options) {
             c.header("cross-origin-embedder-policy", "require-corp");
             c.header("cache-control", isImmutable ? "public, max-age=31536000, immutable" : noStore);
             const acceptsBr = encodingQuality(c.req.header("accept-encoding"), "br") > 0;
-            const servePatched = async (patch, contentType) => {
-                const asset = await artifactCache.getPatchedText(file, patch, isImmutable ? 6 : 5);
-                c.header("vary", "accept-encoding");
+            const servePatched = async (patch, contentType, variant = "", vary = "accept-encoding") => {
+                const asset = await artifactCache.getPatchedText(file, patch, isImmutable ? 6 : 5, variant);
+                c.header("vary", vary);
                 if (asset.br && acceptsBr) {
                     return c.body(asset.br, 200, { "content-type": contentType, "content-encoding": "br" });
                 }
@@ -380,11 +432,33 @@ export function createGameClientRoutes(options) {
                 return c.body(await asset.readRaw(), 200, { "content-type": "application/wasm" });
             }
             if (name === "manifest.json") {
-                return await servePatched((raw) => patcher.silenceRadioManifest(raw), "application/json");
+                const mobileStrip = stripCustomImgOnMobile && isMobileOrIosRequest(c) && c.req.query("customimg") !== "1";
+                return await servePatched((raw) => {
+                    const noRadio = patcher.silenceRadioManifest(raw);
+                    return mobileStrip ? patcher.stripCustomImgManifest(noRadio) : noRadio;
+                }, "application/json", mobileStrip ? "mobile" : "desktop", "accept-encoding, user-agent");
+            }
+            const contentType = getMimeType(file) ?? "application/octet-stream";
+            const byteRange = parseSingleByteRange(c.req.header("range"), fileStat.size);
+            if (byteRange?.kind === "unsatisfiable") {
+                return c.body(null, 416, {
+                    "content-range": `bytes */${fileStat.size}`,
+                    "accept-ranges": "bytes",
+                });
+            }
+            if (byteRange?.kind === "range") {
+                const { start, end } = byteRange;
+                return c.body(createStreamBody(createReadStream(file, { start, end })), 206, {
+                    "content-type": contentType,
+                    "content-length": String(end - start + 1),
+                    "content-range": `bytes ${start}-${end}/${fileStat.size}`,
+                    "accept-ranges": "bytes",
+                });
             }
             return c.body(createStreamBody(createReadStream(file)), 200, {
-                "content-type": getMimeType(file) ?? "application/octet-stream",
+                "content-type": contentType,
                 "content-length": String(fileStat.size),
+                "accept-ranges": "bytes",
             });
         }
         catch {
@@ -441,7 +515,23 @@ export function createGameClientRoutes(options) {
                 return c.text("Bad Request", 400);
             return await proxyCvsText(c, `/connect?n=${encodeURIComponent(n)}`);
         })
-            .get("/cvs/manifest", async (c) => await proxyCvsText(c, "/manifest"))
+            .get("/cvs/manifest", async (c) => {
+            if (isMobileOrIosRequest(c) && c.req.query("cvs") !== "1") {
+                const rawIp = getClientIp(c);
+                if (!cvsAllowed(toIpKey(rawIp)))
+                    return c.text("Too Many Requests", 429);
+                const ticket = c.req.query("ticket") ?? "";
+                if (checkPlayTicket && !checkPlayTicket(ticket, rawIp))
+                    return c.text("Forbidden", 403);
+                const corsOrigin = artworkCorsOrigin(c.req.header("origin"));
+                if (corsOrigin)
+                    c.header("access-control-allow-origin", corsOrigin);
+                c.header("vary", "Origin, User-Agent");
+                c.header("cache-control", noStore);
+                return c.text("", 200);
+            }
+            return await proxyCvsText(c, "/manifest");
+        })
             .get("/cvs/vehicles", async (c) => {
             const n = c.req.query("n") ?? "";
             if (n && !SAFE_CVS_NICK_RE.test(n))
@@ -461,7 +551,7 @@ export function createGameClientRoutes(options) {
             if (!SAFE_CVS_FILE_RE.test(name))
                 return c.text("Bad Request", 400);
             const rawIp = getClientIp(c);
-            if (!cvsAllowed(toIpKey(rawIp)))
+            if (!cvsFilesAllowed(toIpKey(rawIp)))
                 return c.text("Too Many Requests", 429);
             const ticket = c.req.query("ticket") ?? "";
             if (checkPlayTicket && !checkPlayTicket(ticket, rawIp))

@@ -1,6 +1,6 @@
 {
   "name": "@tinwritescode/samp-web-client",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Shared SA-MP WebGL browser client patcher, WASM artifact cache, browser shims, and Hono routes for DayS and GTAVLC.",
   "type": "module",
   "exports": {

@@ -11,6 +11,7 @@ declare const ClientCrashReportSchema: z.ZodObject<{
         wasm_runtime_error: "wasm_runtime_error";
         engine_abort: "engine_abort";
         webgl_context_lost: "webgl_context_lost";
+        unclean_exit_jetsam: "unclean_exit_jetsam";
         window_error: "window_error";
         unhandled_rejection: "unhandled_rejection";
     }>;
@@ -45,6 +46,8 @@ export interface GameClientOptions {
     readonly artworkCdnOrigin?: string | null;
     /** Enable Custom-Vehicle-Samp (CVS) WASM sidecar hook + `/cvs/*` proxy routes (defaults to `profile.enableCustomVehicles ?? false`). */
     readonly enableCustomVehicles?: boolean;
+    /** Zero out oversized `SAMP/custom.img` in `manifest.json` for iOS/mobile User-Agents so mobile clients fall back to vanilla models (default: `true`). */
+    readonly stripCustomImgOnMobile?: boolean;
     /** Optional CDN/R2 origin to 302-redirect `/cvs/files/:name` (`.dff`/`.txd`/`.ifp`). */
     readonly cvsCdnOrigin?: string | null;
     readonly sampHost: string;

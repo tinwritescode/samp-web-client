@@ -12,11 +12,13 @@ import {
   cp1258,
   createClientPatcher,
   createGameClientRoutes,
+  createWasmArtifactCache,
   CVS_WASM_ABI,
   ENGINE_PATCHES,
   isGameClientAvailable,
   patchEngineWasm,
   patchWasmWithCvsSidecar,
+  stripCustomImgManifest,
   stripWasmNameSection,
   verifyPatchRules,
   type ClientCrashLogEntry,
@@ -455,6 +457,571 @@ describe("patchWasmWithCvsSidecar", () => {
     assert.ok(html.includes('data-gtavlc-shim="cvs-vehicle-shim.js"'));
     assert.equal(patcher.patchLauncherHtml(html), html);
     assert.ok(patcher.engineJsRules.some((r) => r.name === "expose-wasm-cvs-bridge"));
+  });
+});
+
+describe("iOS crash hardening", () => {
+  test("stripCustomImgManifest zeroes only SAMP/custom.img while preserving other entries", () => {
+    const raw = JSON.stringify({
+      pack: 1,
+      streams: [
+        { path: "SAMP/custom.img", size: 77580288, group: "game" },
+        { path: "models/gta3.img", size: 963532800, group: "game" },
+      ],
+    });
+    const out = JSON.parse(stripCustomImgManifest(raw)) as { streams: Array<{ path: string; size: number }> };
+    assert.equal(out.streams[0]?.size, 0);
+    assert.equal(out.streams[1]?.size, 963532800);
+  });
+
+  test("mobile-backbuffer-cap preserves Infinity when ?scale= is set, caps iOS at 5e5 and Android at 6e5", () => {
+    const patcher = createClientPatcher(SAMPLE_PROFILE);
+    const patched = patcher.patchLauncherHtml('k=!f&&matchMedia("(pointer: coarse)").matches?15e5:1/0');
+    assert.equal(patcher.patchLauncherHtml(patched), patched);
+
+    const evalCap = (f: number, ua: string, platform: string, touchPoints: number, coarse: boolean) =>
+      runInNewContext(`let k; ${patched}; k`, {
+        f,
+        navigator: { userAgent: ua, platform, maxTouchPoints: touchPoints },
+        matchMedia: () => ({ matches: coarse }),
+      });
+
+    // Explicit ?scale=0.5 (f=0.5) must stay uncapped Infinity on every platform.
+    assert.equal(evalCap(0.5, "Mozilla/5.0 (iPhone)", "iPhone", 5, true), Infinity);
+    assert.equal(evalCap(0.5, "Mozilla/5.0 (Android)", "Linux", 5, true), Infinity);
+    // iPhone & iPadOS Desktop Mode (coarse=false, MacIntel+touchPoints=5) cap at 5e5.
+    assert.equal(evalCap(0, "Mozilla/5.0 (iPhone)", "iPhone", 5, true), 5e5);
+    assert.equal(evalCap(0, "Mozilla/5.0 (Macintosh)", "MacIntel", 5, false), 5e5);
+    // Android coarse-pointer caps at 6e5; desktop stays Infinity.
+    assert.equal(evalCap(0, "Mozilla/5.0 (Linux; Android 14)", "Linux", 5, true), 6e5);
+    assert.equal(evalCap(0, "Mozilla/5.0 (Windows NT 10.0)", "Win32", 0, false), Infinity);
+  });
+
+  test("launcher iOS rules handle CRLF drop-log-beacon, WASM memory cap, probe leak fixes, and gzip catch inflation", () => {
+    const patcher = createClientPatcher(SAMPLE_PROFILE);
+    const sample = [
+      'const At=()=>{if(Eo=performance.now(),!$t.length)return;const e=$t.join(`\r\n`)+`\r\n`;$t=[],Ie||navigator.sendBeacon("/log?session="+na,e)};setInterval(At,1e3),window.addEventListener("pagehide",At);',
+      'Ft=q.get("lowmem")==="1"||q.get("lowmem")!=="0"&&(matchMedia("(pointer: coarse)").matches||(navigator.deviceMemory||8)<=4),Le=q.get("mem32")==="1"||q.get("mem32")!=="0"&&(/Android/.test(navigator.userAgent)&&(performance.memory?.jsHeapSizeLimit??1/0)<=1100*1048576||/Windows NT/.test(navigator.userAgent)&&!/Win64/.test(navigator.userAgent)),Ta=(Le?24:Ft?48:192)*1024*1024',
+      'const s=Le?128:256,o=Number(q.get("memmax"))||(Le?192:Ft?512:1024);',
+      "await Promise.all(Array.from({length:Le?1:ce.bundles.length},A))",
+      "const F=Promise.all($.map(I=>c(I,!0))),w=16,m=$[0]-$[0]%w;for(let I=m;I<m+w&&I*de<o;I++)f.has(I)||c(I,!1).catch(()=>{});",
+      'async function va(e){if(!Ae||q.get("prefetch")==="0")return;const n=16,s=16;',
+      'const b=k(A?c.body.pipeThrough(new DecompressionStream("gzip")):c.body);return await p.put(f,new Response(b.stream)),b.length()}catch(b){if(!A)throw b;const S=await fetch(v,{priority:"low"});if(!S.ok)throw h(S.status);const T=new Uint8Array(await S.arrayBuffer());return await p.put(f,new Response(T)),T.length}',
+      'const M=document.createElement("canvas").getContext("webgl2");return M?Math.min(M.getParameter(M.MAX_RENDERBUFFER_SIZE),M.getParameter(M.MAX_VIEWPORT_DIMS)[0]):4096',
+      'l=/swiftshader|llvmpipe|softpipe|software|basic render/i.test(n)||!!t&&!document.createElement("canvas").getContext("webgl2",{failIfMajorPerformanceCaveat:!0})&&!document.createElement("canvas").getContext("webgl",{failIfMajorPerformanceCaveat:!0}),t?.getExtension("WEBGL_lose_context")?.loseContext()',
+      'N.addEventListener("webglcontextlost",()=>{if(y||globalThis.notsaPageClosing)return;y=!0,globalThis.notsaGlLost=!0;',
+      'const Sn=ue==="/game"?"/SAAssets":ue+"/notsa-pack.json"',
+    ].join("\n");
+    const patched = patcher.patchLauncherHtml(sample);
+    assert.ok(patched.includes("const At=()=>{};"));
+    assert.ok(patched.includes("?20:Le?24:Ft?48:192"));
+    assert.ok(patched.includes("_ios?384:Ft?512:1024"));
+    assert.ok(patched.includes("w=Ft||Le||"));
+    assert.ok(patched.includes('q.get("prefetch")!=="1"'));
+    assert.ok(patched.includes("_r[0]===31&&_r[1]===139"));
+    assert.ok(patched.includes('M.getExtension("WEBGL_lose_context")?.loseContext()'));
+    assert.ok(patched.includes('_g?.getExtension("WEBGL_lose_context")?.loseContext()'));
+    assert.ok(patched.includes("globalThis.notsaEngineDied?.();"));
+    assert.ok(patched.includes('q.get("customimg")==="1"?"?customimg=1":""'));
+    assert.equal(patcher.patchLauncherHtml(patched), patched);
+  });
+
+  test("engine JS rules expose Asyncify-safe isFrameIdle, equalpower panner on iOS, and canvas scratch fallback", () => {
+    const patcher = createClientPatcher({ ...SAMPLE_PROFILE, enableCustomVehicles: true });
+    const engineStub = [
+      'function IsTouchScreenMain(){try{return matchMedia("(pointer: coarse)").matches?1:0}catch{return 0}}',
+      'wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),wasmExports;',
+      't&&t.panner&&(t.panner.panningModel="HRTF");',
+      'r.panningModel=e.context.hrtf?"HRTF":"equalpower";',
+      'const y=new OffscreenCanvas(16,16).getContext("2d");',
+      'd=new OffscreenCanvas(Math.max(1,l),Math.max(1,u.cell));',
+    ].join("\n");
+    const patched = patcher.patchEngineJs(engineStub);
+    assert.ok(patched.includes("isFrameIdle"));
+    assert.ok(patched.includes("isReading"));
+    assert.ok(patched.includes('"equalpower":"HRTF"'));
+    assert.ok(patched.includes("__sampFontMeasureCanvas"));
+    assert.ok(patched.includes("__sampFontGlyphCanvas"));
+
+    // Verify Asyncify isFrameIdle semantics live
+    const bridgeRule = patcher.engineJsRules.find((r) => r.name === "expose-wasm-cvs-bridge")!;
+    const bridgeCode = applyPatchRules(
+      "wasmExports=o.exports,wasmExports=Asyncify.instrumentWasmExports(wasmExports),assignWasmExports(wasmExports),wasmExports",
+      [bridgeRule],
+    ).output;
+    const ctx: Record<string, unknown> = {
+      o: { exports: {} },
+      wasmExports: null,
+      Asyncify: { instrumentWasmExports: (e: unknown) => e, state: 0, currData: 0x1234 },
+      assignWasmExports: () => {},
+      HEAPU8: new Uint8Array(8),
+      HEAPU16: new Uint16Array(4),
+      HEAPU32: new Uint32Array(2),
+      HEAPF32: new Float32Array(2),
+      notsaWait: { what: "read /game/models/gta3.img 0+262144" },
+      notsaEngineDead: false,
+    };
+    runInNewContext(bridgeCode, ctx);
+    const bridge = (ctx as { __gtavlcWasm: { isIdle(): boolean; isFrameIdle(): boolean; isReading(): boolean } }).__gtavlcWasm;
+    // Suspended mid-_fd_read with Asyncify.state===0 and currData!=0 MUST NOT be considered idle!
+    assert.equal(bridge.isReading(), true);
+    assert.equal(bridge.isFrameIdle(), false);
+    assert.equal(bridge.isIdle(), false);
+    // Suspended at frame limiter boundary IS safe.
+    ctx.notsaWait = { what: "frame pace 12.0 ms" };
+    assert.equal(bridge.isReading(), false);
+    assert.equal(bridge.isFrameIdle(), true);
+    // Unwinding (Asyncify.state=1) is NOT safe.
+    (ctx.Asyncify as { state: number }).state = 1;
+    assert.equal(bridge.isFrameIdle(), false);
+    // Engine dead is NOT safe.
+    (ctx.Asyncify as { state: number; currData: number | null }).state = 0;
+    (ctx.Asyncify as { currData: number | null }).currData = null;
+    ctx.notsaEngineDead = true;
+    assert.equal(bridge.isFrameIdle(), false);
+  });
+
+  test("mobile-gl-shim applies WebGL2 low-power/no-MSAA overrides on iPadOS Desktop Mode but leaves desktop untouched", async () => {
+    const shim = await readFile(new URL("../shims/mobile-gl-shim.js", import.meta.url), "utf8");
+    const runShim = (ua: string, platform: string, touchPoints: number, coarse: boolean) => {
+      let received: Record<string, unknown> | undefined;
+      class FakeCanvas {
+        getContext(_type: string, attrs?: Record<string, unknown>) {
+          received = attrs;
+          return {};
+        }
+      }
+      runInNewContext(shim, {
+        navigator: { userAgent: ua, platform, maxTouchPoints: touchPoints },
+        matchMedia: () => ({ matches: coarse }),
+        HTMLCanvasElement: FakeCanvas,
+      });
+      new FakeCanvas().getContext("webgl2", { antialias: true, alpha: true, depth: false });
+      return received;
+    };
+
+    const ipadDesktop = runShim("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 5, false);
+    assert.equal(ipadDesktop?.antialias, false);
+    assert.equal(ipadDesktop?.alpha, false);
+    assert.equal(ipadDesktop?.preserveDrawingBuffer, false);
+    assert.equal(ipadDesktop?.powerPreference, "low-power");
+    assert.equal(ipadDesktop?.depth, false);
+
+    const macDesktop = runShim("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 0, false);
+    assert.equal(macDesktop?.antialias, true);
+    assert.equal(macDesktop?.alpha, true);
+  });
+
+  test("cvs-vehicle-shim disables on iOS by default, supports ?cvs=1 opt-in, fetches on-demand, strips ticket from cache key, and frees fileBytes", async () => {
+    const shim = await readFile(new URL("../shims/cvs-vehicle-shim.js", import.meta.url), "utf8");
+
+    // 1. iOS default -> disabled cleanly with 0 network requests
+    let iosFetches = 0;
+    const iosCvs = runInNewContext(`${shim}\nglobalThis.gtavlcCvs`, {
+      setInterval: () => 1,
+      URLSearchParams,
+      TextEncoder,
+      navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", platform: "iPhone", maxTouchPoints: 5 },
+      matchMedia: () => ({ matches: true }),
+      location: { search: "?ticket=secret123" },
+      fetch: async () => {
+        iosFetches++;
+        return new Response("");
+      },
+    });
+    await iosCvs.syncNow();
+    assert.equal(iosCvs.getStatus().disabled, true);
+    assert.equal(iosCvs.getStatus().phase, "disabled_mobile");
+    assert.equal(iosFetches, 0);
+
+    // 2. Desktop/opt-in: on-demand fetch (skips unused model 30009), strips ?ticket from CacheStorage key, frees fileBytes, gates on isFrameIdle
+    const memory = new WebAssembly.Memory({ initial: 256 });
+    const u8 = new Uint8Array(memory.buffer);
+    const u16 = new Uint16Array(memory.buffer);
+    const u32 = new Uint32Array(memory.buffer);
+    const f32 = new Float32Array(memory.buffer);
+    let heap = 0x10000;
+    const fetchedUrls: string[] = [];
+    const cachePuts: string[] = [];
+    let frameIdle = false;
+    const manifest = [
+      "M|30008|579|active.dff|active.txd|0|0|0|0",
+      "M|30009|411|unused.dff|unused.txd|0|0|0|0",
+    ].join("\n");
+    const cvs = runInNewContext(`${shim}\nglobalThis.gtavlcCvs`, {
+      setInterval: () => 1,
+      URLSearchParams,
+      TextEncoder,
+      Response,
+      location: { search: "?cvs=1&ticket=ephemeral-tkt" },
+      navigator: { userAgent: "Mozilla/5.0 (iPhone)", platform: "iPhone", maxTouchPoints: 5 },
+      caches: {
+        open: async () => ({
+          match: async () => undefined,
+          put: async (key: string) => {
+            cachePuts.push(key);
+          },
+        }),
+      },
+      fetch: async (url: string) => {
+        fetchedUrls.push(url);
+        if (url.startsWith("/cvs/manifest")) return new Response(manifest);
+        if (url.startsWith("/cvs/vehicles")) return new Response("V|10|30008|0|0|0\n");
+        return new Response(new Uint32Array([0x10, 0, 0]));
+      },
+      __gtavlcWasm: {
+        isIdle: () => true,
+        isFrameIdle: () => frameIdle,
+        isReading: () => !frameIdle,
+        getU8: () => u8,
+        getU16: () => u16,
+        getU32: () => u32,
+        getF32: () => f32,
+        rawExports: {
+          cvs_set_state() {},
+          cvs_free() {},
+          cvs_malloc(size: number) {
+            const ptr = heap;
+            heap += (size + 3) & ~3;
+            return ptr;
+          },
+          cvs_find_txd_slot: () => 1,
+          cvs_load_txd: () => 1,
+          cvs_read_clump: () => 0x5000,
+          cvs_vcall1() {},
+          cvs_vcall2(index: number, ptr: number, arg: number) {
+            if (index === cvs.ABI.VT_SET_CLUMP) {
+              u32[(ptr + cvs.ABI.OFF_MI_CLUMP) >> 2] = arg;
+              u32[(ptr + cvs.ABI.OFF_MI_VEH_STRUCT) >> 2] = 0x6000;
+            }
+          },
+        },
+      },
+    });
+    const abi = cvs.ABI;
+    const pool = 0x100;
+    const vehPtr = 0x2000;
+    const vtable = 0x400;
+    const stockMi = 0x1800;
+    u32[abi.ADDR_VEHICLE_POOL_PTR >> 2] = pool;
+    u32.set([vehPtr, 0x200, 1], pool >> 2);
+    u32[abi.ADDR_VEH_STRUCT_POOL_PTR >> 2] = 0x300;
+    u32[0x300 >> 2] = 0x310;
+    u32.set([0, 0x320, 1], 0x310 >> 2);
+    u8[0x320] = 0x80;
+    u32[abi.ADDR_MODEL_INFO_PTRS_PTR >> 2] = 0x800;
+    u32[(0x800 >> 2) + 579] = stockMi;
+    u32[stockMi >> 2] = vtable;
+    for (const index of [abi.VT_SET_CLUMP, abi.VT_DELETE_RW, abi.VT_SET_MODEL_INDEX, abi.VT_PRERENDER, abi.VT_RENDER]) {
+      u32[(vtable >> 2) + index] = index;
+    }
+    u8[0x200] = 0x00;
+    u32[vehPtr >> 2] = vtable;
+    u16[(vehPtr + abi.OFF_ENT_MODEL_INDEX) >> 1] = 579;
+    u32[(vehPtr + abi.OFF_ENT_RW_OBJECT) >> 2] = 0x7000;
+
+    // While isFrameIdle() is false (mid-_fd_read), tick MUST NOT touch WASM or fetch!
+    await cvs.syncNow();
+    assert.equal(cvs.getStatus().statePtr, 0);
+    assert.equal(fetchedUrls.length, 0);
+
+    // Once frame-idle, fetches ONLY active 30008 files (never unused 30009), strips ticket from cache keys, and frees fileBytes!
+    frameIdle = true;
+    await cvs.syncNow();
+    assert.ok(fetchedUrls.some((u) => u.includes("/cvs/files/active.dff")));
+    assert.ok(!fetchedUrls.some((u) => u.includes("unused.dff")));
+    assert.deepEqual(cachePuts, ["/cvs/files/active.txd", "/cvs/files/active.dff"]);
+    assert.equal(cvs.getStatus().downloadedFileCount, 0);
+    assert.equal(cvs.getStatus().loadedModelCount, 1);
+    assert.equal(cvs.getBoundCount(), 1);
+  });
+
+  test("cvs-vehicle-shim frees cmi and rolls back TXD ref on SetClump failure and backs off on HTTP 429", async () => {
+    const shim = await readFile(new URL("../shims/cvs-vehicle-shim.js", import.meta.url), "utf8");
+    const memory = new WebAssembly.Memory({ initial: 256 });
+    const u8 = new Uint8Array(memory.buffer);
+    const u16 = new Uint16Array(memory.buffer);
+    const u32 = new Uint32Array(memory.buffer);
+    const f32 = new Float32Array(memory.buffer);
+    let heap = 0x10000;
+    const freed: number[] = [];
+    let return429 = false;
+    const pollCallbacks: Array<() => void> = [];
+    let vehicleFetchCount = 0;
+
+    const cvs = runInNewContext(`${shim}\nglobalThis.gtavlcCvs`, {
+      setInterval: (fn: () => void) => {
+        pollCallbacks.push(fn);
+        return 1;
+      },
+      URLSearchParams,
+      TextEncoder,
+      Response,
+      fetch: async (url: string) => {
+        if (url === "/cvs/manifest") return new Response("M|30008|579|broken.dff|broken.txd|0|0|0|0");
+        if (url === "/cvs/vehicles") {
+          vehicleFetchCount++;
+          if (return429) return new Response("Too Many Requests", { status: 429, headers: { "retry-after": "5" } });
+          return new Response("V|10|30008|0|0|0\n");
+        }
+        return new Response(new Uint32Array([0x10, 0, 0]));
+      },
+      __gtavlcWasm: {
+        isFrameIdle: () => true,
+        isReading: () => false,
+        getU8: () => u8,
+        getU16: () => u16,
+        getU32: () => u32,
+        getF32: () => f32,
+        rawExports: {
+          cvs_set_state() {},
+          cvs_free(ptr: number) {
+            freed.push(ptr);
+          },
+          cvs_malloc(size: number) {
+            const ptr = heap;
+            heap += (size + 3) & ~3;
+            return ptr;
+          },
+          cvs_find_txd_slot: () => 2,
+          cvs_load_txd: () => 1,
+          cvs_read_clump: () => 0x5000,
+          cvs_vcall1() {},
+          cvs_vcall2() {
+            // Simulate an unexpected WASM trap/exception mid-SetClump to verify finally rollback cleans up cmi + TXD ref
+            throw new Error("simulated_set_clump_trap");
+          },
+        },
+      },
+    });
+
+    const abi = cvs.ABI;
+    const pool = 0x100;
+    const vehPtr = 0x2000;
+    const vtable = 0x400;
+    const stockMi = 0x1800;
+    const txdPoolPtr = 0x900;
+    const txdPool = 0x920;
+    const txdObjs = 0x940;
+    u32[abi.ADDR_TXD_POOL_PTR >> 2] = txdPoolPtr;
+    u32[txdPoolPtr >> 2] = txdPool;
+    u32[txdPool >> 2] = txdObjs;
+    u32[(txdObjs + 2 * abi.TXD_DEF_SIZE) >> 2] = 0x4444;
+    u16[(txdObjs + 2 * abi.TXD_DEF_SIZE + 4) >> 1] = 0;
+
+    u32[abi.ADDR_VEHICLE_POOL_PTR >> 2] = pool;
+    u32.set([vehPtr, 0x200, 1], pool >> 2);
+    u32[abi.ADDR_VEH_STRUCT_POOL_PTR >> 2] = 0x300;
+    u32[0x300 >> 2] = 0x310;
+    u32.set([0, 0x320, 1], 0x310 >> 2);
+    u8[0x320] = 0x80;
+    u32[abi.ADDR_MODEL_INFO_PTRS_PTR >> 2] = 0x800;
+    u32[(0x800 >> 2) + 579] = stockMi;
+    u32[stockMi >> 2] = vtable;
+    for (const index of [abi.VT_SET_CLUMP, abi.VT_DELETE_RW, abi.VT_SET_MODEL_INDEX, abi.VT_PRERENDER, abi.VT_RENDER]) {
+      u32[(vtable >> 2) + index] = index;
+    }
+    u8[0x200] = 0x00;
+    u32[vehPtr >> 2] = vtable;
+    u16[(vehPtr + abi.OFF_ENT_MODEL_INDEX) >> 1] = 579;
+    u32[(vehPtr + abi.OFF_ENT_RW_OBJECT) >> 2] = 0x7000;
+
+    await cvs.syncNow();
+    assert.ok(String(cvs.getStatus().lastError).includes("simulated_set_clump_trap"));
+    // TXD refcount must be rolled back to 0 and cmi freed even when SetClump throws
+    assert.equal(u16[(txdObjs + 2 * abi.TXD_DEF_SIZE + 4) >> 1], 0);
+    assert.ok(freed.length >= 6);
+    assert.equal(cvs.getStatus().downloadedFileCount, 0);
+
+    // HTTP 429 triggers backoff and suppresses subsequent timer ticks
+    return429 = true;
+    await cvs.syncNow();
+    assert.equal(cvs.getStatus().backoffMs, 5000);
+    const fetchesBeforeTimer = vehicleFetchCount;
+    pollCallbacks[0]?.();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(vehicleFetchCount, fetchesBeforeTimer);
+  });
+
+  test("crash-telemetry-shim reports unclean_exit_jetsam for prior iOS session without pagehide and marks clean exit on pagehide", async () => {
+    const shim = await readFile(new URL("../shims/crash-telemetry-shim.js", import.meta.url), "utf8");
+    const store = new Map<string, string>([
+      [
+        "gtavlc.session",
+        JSON.stringify({ at: Date.now() - 15_000, ended: false, hidden: false, ios: true, stage: "main", frames: 420 }),
+      ],
+      ["notsa.trail", JSON.stringify({ at: Date.now() - 15_000, ended: false, lines: ["12.3 [samp] joined ticket=secret99"] })],
+    ]);
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const listeners = new Map<string, Array<() => void>>();
+    const ctx: Record<string, unknown> = {
+      performance: { now: () => 100 },
+      Blob,
+      URLSearchParams,
+      location: { search: "" },
+      navigator: {
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+        platform: "iPhone",
+        maxTouchPoints: 5,
+        sendBeacon: (_url: string, blob: Blob) => {
+          void blob.text().then((t) => sentBodies.push(JSON.parse(t) as Record<string, unknown>));
+          return true;
+        },
+      },
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+      },
+      addEventListener: (ev: string, fn: () => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      setTimeout: (fn: () => void) => {
+        fn();
+        return 1;
+      },
+      setInterval: () => 1,
+    };
+    runInNewContext(shim, ctx);
+    assert.equal(ctx.__gtavlcJetsamHandled, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sentBodies.length, 1);
+    assert.equal(sentBodies[0]?.kind, "unclean_exit_jetsam");
+    assert.equal(sentBodies[0]?.ios, true);
+    assert.equal(sentBodies[0]?.frames, 420);
+    assert.ok(String(sentBodies[0]?.stack).includes("ticket=[redacted]"));
+
+    // Clean exit via pagehide marks gtavlc.session ended=true, and bfcache pageshow restores ended=false
+    for (const fn of listeners.get("pagehide") ?? []) fn();
+    const saved = JSON.parse(store.get("gtavlc.session") ?? "{}") as { ended?: boolean };
+    assert.equal(saved.ended, true);
+    for (const fn of listeners.get("pageshow") ?? []) (fn as (ev?: { persisted?: boolean }) => void)({ persisted: true });
+    const restored = JSON.parse(store.get("gtavlc.session") ?? "{}") as { ended?: boolean };
+    assert.equal(restored.ended, false);
+  });
+
+  test("patchEngineWasm applies 64MB CStreaming patch on exact 20-byte signature and no-ops on mismatch", () => {
+    const patch = ENGINE_PATCHES.get("client_asyncify.wasm")!.find((p) => p.offset === 0x82c2e1)!;
+    assert.ok(patch);
+    const matched = Buffer.alloc(0x82c300);
+    Buffer.from(patch.bytes, "hex").copy(matched, patch.offset);
+    patchEngineWasm(matched, [patch]);
+    assert.equal(matched[patch.offset + 10], 0x20);
+
+    const mismatched = Buffer.alloc(0x82c300);
+    Buffer.from(patch.bytes, "hex").copy(mismatched, patch.offset);
+    mismatched[patch.offset + 19] = 0xff; // 1-byte mismatch
+    patchEngineWasm(mismatched, [patch]);
+    assert.equal(mismatched[patch.offset + 10], 0x30); // untouched!
+  });
+
+  test("routes strip SAMP/custom.img on mobile manifest, support RFC 9110 Range 206/416, gate /cvs/manifest on mobile, and accept unclean_exit_jetsam", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "samp-web-client-ios-test-"));
+    try {
+      await writeFile(path.join(dir, "local.html"), "<html><head><title>SA-MP</title></head><body></body></html>");
+      await writeFile(
+        path.join(dir, "manifest.json"),
+        JSON.stringify({
+          pack: 1,
+          streams: [
+            { path: "SAMP/custom.img", size: 77580288, group: "game" },
+            { path: "models/gta3.img", size: 963532800, group: "game" },
+            { path: "audio/streams/CH", size: 12345, group: "radio" },
+          ],
+        }),
+      );
+      await writeFile(path.join(dir, "client.wasm"), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+      await writeFile(path.join(dir, "sample.bin"), Buffer.from("0123456789ABCDEF"));
+
+      // Verify artifact cache separates desktop & mobile variants on same file
+      const cache = createWasmArtifactCache();
+      const desktopAsset = await cache.getPatchedText(path.join(dir, "manifest.json"), () => "desktop", 5, "desktop");
+      const mobileAsset = await cache.getPatchedText(path.join(dir, "manifest.json"), () => "mobile", 5, "mobile");
+      assert.equal((await desktopAsset.readRaw()).toString("utf8"), "desktop");
+      assert.equal((await mobileAsset.readRaw()).toString("utf8"), "mobile");
+
+      const crashes: ClientCrashLogEntry[] = [];
+      const app = createGameClientRoutes({
+        profile: { ...SAMPLE_PROFILE, enableCustomVehicles: true },
+        gameDir: dir,
+        sampHost: "127.0.0.1",
+        sampPort: 7777,
+        noStore: "no-store",
+        siteOrigin: "https://main.example",
+        onClientCrash: (entry) => crashes.push(entry),
+      });
+
+      // Desktop manifest keeps SAMP/custom.img full size; mobile UA zeroes it; ?customimg=1 opts back in
+      const desktopMan = JSON.parse(
+        await (await app.request("http://main.example/game-client/manifest.json", {
+          headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+        })).text(),
+      ) as { streams: Array<{ path: string; size: number }> };
+      assert.equal(desktopMan.streams[0]?.size, 77580288);
+      assert.equal(desktopMan.streams[2]?.size, 0);
+
+      const iosManRes = await app.request("http://main.example/game-client/manifest.json", {
+        headers: { "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" },
+      });
+      assert.ok((iosManRes.headers.get("vary") ?? "").toLowerCase().includes("user-agent"));
+      const iosMan = JSON.parse(await iosManRes.text()) as { streams: Array<{ path: string; size: number }> };
+      assert.equal(iosMan.streams[0]?.size, 0);
+      assert.equal(iosMan.streams[1]?.size, 963532800);
+
+      const optInMan = JSON.parse(
+        await (await app.request("http://main.example/game-client/manifest.json?customimg=1", {
+          headers: { "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" },
+        })).text(),
+      ) as { streams: Array<{ path: string; size: number }> };
+      assert.equal(optInMan.streams[0]?.size, 77580288);
+
+      // RFC 9110 Range support on raw local files
+      const fullRes = await app.request("http://main.example/game-client/sample.bin");
+      assert.equal(fullRes.status, 200);
+      assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(await fullRes.text(), "0123456789ABCDEF");
+
+      const partialRes = await app.request("http://main.example/game-client/sample.bin", {
+        headers: { range: "bytes=2-5" },
+      });
+      assert.equal(partialRes.status, 206);
+      assert.equal(partialRes.headers.get("content-range"), "bytes 2-5/16");
+      assert.equal(partialRes.headers.get("content-length"), "4");
+      assert.equal(await partialRes.text(), "2345");
+
+      const suffixRes = await app.request("http://main.example/game-client/sample.bin", {
+        headers: { range: "bytes=-4" },
+      });
+      assert.equal(suffixRes.status, 206);
+      assert.equal(suffixRes.headers.get("content-range"), "bytes 12-15/16");
+      assert.equal(await suffixRes.text(), "CDEF");
+
+      const badRangeRes = await app.request("http://main.example/game-client/sample.bin", {
+        headers: { range: "bytes=999-" },
+      });
+      assert.equal(badRangeRes.status, 416);
+      assert.equal(badRangeRes.headers.get("content-range"), "bytes */16");
+
+      // /cvs/manifest returns empty 200 on mobile/iOS UA without hitting upstream
+      const mobileCvsRes = await app.request("http://main.example/cvs/manifest", {
+        headers: { "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" },
+      });
+      assert.equal(mobileCvsRes.status, 200);
+      assert.equal(await mobileCvsRes.text(), "");
+
+      // /api/client-crash accepts unclean_exit_jetsam
+      const jetsamRes = await app.request("http://main.example/api/client-crash", {
+        method: "POST",
+        headers: { origin: "https://main.example", "content-type": "application/json" },
+        body: JSON.stringify({ kind: "unclean_exit_jetsam", message: "Prior iOS session ended uncleanly", ios: true }),
+      });
+      assert.equal(jetsamRes.status, 204);
+      assert.equal(crashes.length, 1);
+      assert.equal(crashes[0]?.kind, "unclean_exit_jetsam");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
